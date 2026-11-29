@@ -6,7 +6,7 @@
 **블록코딩 / 엔트리파이썬 작품**을 만들 수 있게 해 주는 MCP 서버입니다.
 
 오브젝트 추가(라이브러리 2천여 개 스프라이트·배경·소리 검색), 직접 그린 이미지 업로드, 엔트리파이썬 → 블록 변환,
-블록 JSON 작성, 변수·리스트·신호·함수, 장면, 실행·키 입력·스크린샷으로 테스트, `.ent` 저장/열기까지 지원합니다.
+블록 JSON 작성, 붓 그리기/채우기, 변수·리스트·신호·함수, 장면(복제 포함), 실행·키 입력·스크린샷으로 테스트, `.ent` 저장/열기까지 지원합니다.
 작업은 **실제 엔트리 창에서 실시간으로** 보입니다.
 
 > An MCP server that lets AI agents (Claude, Codex, ...) build Entry (Korean block-coding platform) projects by driving the locally installed Entry offline app (Windows and macOS).

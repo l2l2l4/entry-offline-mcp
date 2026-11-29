@@ -3,7 +3,7 @@
 // It defines window.__entryMcp, a helper layer on top of the Entry (entryjs) runtime.
 // It must be plain browser JS (no require / import).
 (function () {
-  const VERSION = 32;
+  const VERSION = 33;
   if (window.__entryMcp && window.__entryMcp.VERSION === VERSION) return;
 
   const M = { VERSION };
@@ -1279,7 +1279,7 @@
     return { removed: o.name };
   };
 
-  M.cloneObject = async function (ref, newName) {
+  M.cloneObject = async function (ref, newName, targetSceneId) {
     await M.ensureStopped();
     const o = M.findObject(ref);
     const json = o.toJSON();
@@ -1297,7 +1297,21 @@
     const pid = json.selectedPictureId;
     const pidx = o.pictures.findIndex((p) => p.id === pid);
     if (pidx >= 0) json.selectedPictureId = json.sprite.pictures[pidx].id;
-    return M.addObjectModel(json, null, o.scene && o.scene.id);
+    return M.addObjectModel(json, null, targetSceneId || (o.scene && o.scene.id));
+  };
+
+  M.cloneScene = async function (ref, name, index) {
+    await M.ensureStopped();
+    const src = M.findScene(ref);
+    const objs = allObjects().filter((o) => o.scene && o.scene.id === src.id);
+    const ns = Entry.scene.addScene(undefined, index);
+    if (name) renameScene(ns, name);
+    const cloned = [];
+    for (const o of objs) {
+      const info = await M.cloneObject(o, undefined, ns.id);
+      cloned.push({ id: info.id, name: info.name });
+    }
+    return { id: ns.id, name: ns.name, from: src.name, clonedObjects: cloned, scenes: scenes().map((x) => x.name) };
   };
 
   // ---------------------------------------------------------------- scenes
@@ -1308,6 +1322,7 @@
       if (name) renameScene(s, name);
       return { id: s.id, name: s.name, scenes: scenes().map((x) => x.name) };
     }
+    if (action === 'duplicate') return M.cloneScene(scene, name, index);
     const s = M.findScene(scene);
     if (action === 'rename') {
       renameScene(s, name);

@@ -568,8 +568,12 @@ tool(
 tool(
   server,
   'entry_scene',
-  "장면 관리: add(name), rename(scene,name), select(scene), delete(scene), move(scene,index). 오브젝트는 '현재 선택된 장면'에 추가되므로, 다른 장면에 넣으려면 entry_add_object의 scene 인자를 쓰세요.",
-  { action: z.enum(['add', 'rename', 'select', 'delete', 'move']), scene: z.string().optional(), name: z.string().optional(), index: z.number().int().optional() },
+  [
+    "장면 관리: add(name), rename(scene,name), select(scene), delete(scene), move(scene,index), duplicate(scene,name).",
+    "duplicate: scene(복제할 원본 장면, 생략 시 현재 장면)의 모든 오브젝트(코드·모양·소리 포함)를 name으로 된 새 장면에 그대로 복제. 엔트리가 오브젝트 이름이 겹치지 않도록 자동으로 번호를 붙이며(예: 엔트리봇 → 엔트리봇1), 결과의 clonedObjects(새 id/이름 목록)로 확인할 수 있습니다. 시작/게임/결과처럼 비슷한 장면을 템플릿으로 만들 때 유용.",
+    "오브젝트는 '현재 선택된 장면'에 추가되므로, 다른 장면에 넣으려면 entry_add_object의 scene 인자를 쓰세요.",
+  ].join('\n'),
+  { action: z.enum(['add', 'rename', 'select', 'delete', 'move', 'duplicate']), scene: z.string().optional(), name: z.string().optional(), index: z.number().int().optional() },
   async (a) => text(await bridge('sceneOp', a))
 );
 
@@ -579,14 +583,15 @@ tool(
   'entry_data',
   [
     '변수/리스트/신호 관리.',
-    "kind='variable'|'list'|'message'. action='add'|'set'|'rename'|'delete'.",
-    "variable: value(초기값), visible(무대에 표시), x,y(표시 위치), scope('global' 또는 오브젝트 이름=그 오브젝트 전용 지역변수).",
+    "kind='variable'|'slide'|'list'|'message'. action='add'|'set'|'rename'|'delete'.",
+    "variable: value(초기값), visible(무대에 표시), x,y(표시 위치), scope('global' 또는 오브젝트 이름=그 오브젝트 전용 지역변수), isCloud(true면 클라우드 변수 — 작품이 공유된 뒤에도 값이 서버에 보존됨, 로컬 오프라인 테스트 중엔 일반 변수처럼 동작).",
+    "slide: variable과 동일하되 무대에 슬라이더로 표시됨(kind만 다름).",
     'list: items(초기 항목 배열), visible, x, y, width, height.',
     'message: name만.',
     '파이썬 코드로 스크립트를 넣으면 쓰인 변수/리스트/신호는 자동 생성되지만, 초기값·표시여부·위치는 여기서 정하세요.',
   ].join('\n'),
   {
-    kind: z.enum(['variable', 'list', 'message']),
+    kind: z.enum(['variable', 'slide', 'list', 'message']),
     action: z.enum(['add', 'set', 'rename', 'delete']),
     name: z.string(),
     new_name: z.string().optional(),
@@ -598,8 +603,9 @@ tool(
     y: z.number().optional(),
     width: z.number().optional(),
     height: z.number().optional(),
+    is_cloud: z.boolean().optional().describe('true면 클라우드 변수로 생성 (variable/slide만 해당)'),
   },
-  async (a) => text(await bridge('dataOp', Object.assign({}, a, { newName: a.new_name })))
+  async (a) => text(await bridge('dataOp', Object.assign({}, a, { newName: a.new_name, isCloud: a.is_cloud })))
 );
 
 // ---- functions
