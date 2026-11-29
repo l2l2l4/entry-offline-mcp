@@ -1,5 +1,8 @@
 # 업데이트 로그
 
+### entry_run / entry_input 토큰 사용량 줄이기 (1.0.2)
+`entry_run`과 `entry_input`이 호출할 때마다 기본으로 스크린샷(이미지)과 전체 실행 상태(변수/오브젝트 값)를 같이 돌려주던 것을 기본 `false`로 바꿨습니다(에러/경고 로그는 그대로 항상 포함). 실행 결과를 눈으로 봐야 하거나 값을 확인해야 할 때만 `screenshot`/`state`를 켜면 됩니다. 스크립트를 고치고 다시 실행하는 반복이 많은 작업에서 토큰을 많이 아낄 수 있습니다. 함께 `entry_screenshot`은 `target='stage'`(무대만, 작음)를 우선 쓰도록, `entry_guide`는 세션 중 한 번만 읽도록 설명을 보강했습니다.
+
 ### npm으로 설치할 수 있어요 (1.0.1)
 이제 압축 파일 주소 대신 패키지 이름만으로 설치합니다. `claude mcp add -s user entry -- npx -y entry-offline-mcp` (Windows는 `cmd /c`를 붙입니다). Codex와 다른 클라이언트 설정도 같은 이름으로 바꿨고, 영어 빠른 시작을 README 맨 위에 넣었습니다. GitHub 주소로 설치하는 방법은 대체 방법으로 남겨 두었습니다. 업데이트 로그(CHANGELOG)도 패키지에 함께 들어갑니다.
 
