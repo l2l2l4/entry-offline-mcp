@@ -243,7 +243,7 @@ const server = new McpServer(
 );
 
 // ---- guide
-tool(server, 'entry_guide', '엔트리 MCP 사용 설명서(좌표계, 블록 JSON 형식, 엔트리파이썬 문법, 고품질 작품 제작 팁). 작업 시작 전에 한 번 읽으세요.', {}, async () => text(GUIDE));
+tool(server, 'entry_guide', '엔트리 MCP 사용 설명서(좌표계, 블록 JSON 형식, 엔트리파이썬 문법, 고품질 작품 제작 팁). 분량이 많으니(약 26KB) 세션당 한 번만 읽고, 이후에는 기억해서 쓰세요.', {}, async () => text(GUIDE));
 
 // ---- launch / status
 tool(
@@ -689,9 +689,9 @@ tool(
 tool(
   server,
   'entry_run',
-  "작품 실행 제어. action='start'(시작하기 버튼), 'stop', 'restart'. wait_ms만큼 기다린 뒤 결과를 돌려주며, screenshot=true면 무대 화면 캡처, state=true면 변수/오브젝트 상태 포함. 실행 중 에러/경고 로그도 포함됩니다.",
+  "작품 실행 제어. action='start'(시작하기 버튼), 'stop', 'restart'. wait_ms만큼 기다린 뒤 결과를 돌려주며, 에러/경고 로그는 항상 포함됩니다. 토큰 절약을 위해 screenshot/state는 기본 false — 눈으로 확인해야 할 때만 screenshot=true, 변수/오브젝트 값이 필요할 때만 state=true로 켜세요.",
   { action: z.enum(['start', 'stop', 'restart']), wait_ms: z.number().int().optional(), screenshot: z.boolean().optional(), state: z.boolean().optional() },
-  async ({ action, wait_ms = 1000, screenshot = true, state = true }) => {
+  async ({ action, wait_ms = 1000, screenshot = false, state = false }) => {
     await ensureConnected();
     await sleep(50);
     const logStart = cdp.logs.length;
@@ -718,7 +718,7 @@ tool(
 tool(
   server,
   'entry_screenshot',
-  "화면 캡처. target='stage'(실행 화면만) | 'window'(엔트리 전체 창: 블록 편집기 포함). save_as를 주면 작업폴더/screenshots에 PNG로도 저장.",
+  "화면 캡처. target='stage'(실행 화면만, 기본값, 이미지 작음) | 'window'(엔트리 전체 창: 블록 편집기 포함, 이미지 훨씬 큼 — 편집기 자체를 봐야 할 때만). save_as를 주면 작업폴더/screenshots에 PNG로도 저장.",
   { target: z.enum(['stage', 'window']).optional(), save_as: z.string().optional() },
   async ({ target = 'stage', save_as }) => {
     await ensureConnected();
@@ -749,10 +749,10 @@ tool(
     "{type:'mouse_down'|'mouse_up', x, y}",
     "{type:'text', text, submit?:true} (묻고 기다리기 대답 입력)",
     "{type:'wait', ms}",
-    '마지막에 screenshot/state를 돌려줍니다.',
+    '토큰 절약을 위해 screenshot/state는 기본 false — 결과를 눈으로/값으로 확인해야 할 때만 켜세요.',
   ].join('\n'),
   { events: z.array(z.record(z.string(), z.any())), screenshot: z.boolean().optional(), state: z.boolean().optional() },
-  async ({ events, screenshot = true, state = false }) => {
+  async ({ events, screenshot = false, state = false }) => {
     await ensureConnected();
     const rect = await bridge('stageRect');
     const done = [];
