@@ -28,6 +28,16 @@ Codex: add `[mcp_servers.entry]` with `command = 'npx'`, `args = ['-y', 'entry-o
 
 > 가장 쉬운 방법: Claude Code나 Codex에게 **"https://github.com/l2l2l4/entry-offline-mcp 이 MCP 설치해줘"** 라고 부탁하세요. 설치 후에는 새 대화(세션)를 열어야 엔트리 도구가 보입니다.
 
+### 명령어 없이: Claude 데스크톱 확장 (가장 쉬움)
+터미널이 어렵다면 이 방법을 쓰세요. Node.js도 따로 설치할 필요가 없습니다(Claude 데스크톱에 들어 있음).
+1. [최신 릴리스](https://github.com/l2l2l4/entry-offline-mcp/releases/latest)에서 `entry-offline-mcp-<버전>.mcpb` 파일을 받습니다.
+2. 받은 파일을 **Claude 데스크톱 창에 끌어다 놓고** 설치를 누릅니다.
+   (또는 Claude 데스크톱 → 설정 → 확장 → 고급 설정 → 확장 설치에서 파일 선택. Windows에서 파일을 더블클릭하면 "열 앱 선택" 창이 뜰 수 있으니 끌어다 놓기를 권장해요.)
+3. 채팅에서 새 대화를 열고 "엔트리로 ○○ 만들어줘"라고 부탁하세요.
+
+엔트리가 기본 위치가 아닌 곳에 있으면 확장 설정에서 실행 파일을 골라 주세요. Claude 데스크톱 전용이라 Claude Code·Codex는 아래 방법을 쓰세요.
+
+### 명령어로 설치 (Claude Code · Codex 등)
 npm에 올라가 있어서 패키지 이름(`entry-offline-mcp`)만으로 설치됩니다.
 
 ### Claude Code
