@@ -3,7 +3,7 @@
 // It defines window.__entryMcp, a helper layer on top of the Entry (entryjs) runtime.
 // It must be plain browser JS (no require / import).
 (function () {
-  const VERSION = 34;
+  const VERSION = 35;
   if (window.__entryMcp && window.__entryMcp.VERSION === VERSION) return;
 
   const M = { VERSION };
@@ -1357,6 +1357,16 @@
   }
 
   // ---------------------------------------------------------------- data (variables / lists / messages)
+  // answer an "ask and wait" block directly (typing into the canvas input needs focus, which CDP key events don't give)
+  M.submitAnswer = function ({ text, submit }) {
+    const f = Entry.stage && Entry.stage.inputField;
+    if (!f || f._isHidden !== false) return { answered: false, waiting: false, note: '묻고 기다리기 블록이 대답을 기다리고 있지 않습니다.' };
+    f.value(String(text));
+    if (submit !== false) Entry.dispatchEvent('canvasInputComplete');
+    Entry.requestUpdate = true;
+    return { answered: submit !== false, waiting: f._isHidden === false };
+  };
+
   M.dataOp = async function ({ action, kind, name, newName, value, items, scope, visible, x, y, width, height, isCloud, isRealTime }) {
     await M.ensureStopped();
     const V = vc();
@@ -1397,8 +1407,8 @@
         return M.dataOp({ action: 'set', kind, name, value, items, scope, visible, x, y, width, height });
       }
       const model = { name: String(name), id: hash(), variableType: isList ? 'list' : kind === 'slide' ? 'slide' : 'variable', value: value !== undefined ? value : 0, visible: visible !== undefined ? !!visible : true, object: objectId, isCloud: !!isCloud, isRealTime: !!isRealTime };
-      if (x !== undefined) model.x = x;
-      if (y !== undefined) model.y = y;
+      if (x !== undefined) model.x = Number(x);
+      if (y !== undefined) model.y = -Number(y); // Entry's variable views use y-down screen coords
       if (isList) {
         model.array = (items || []).map((d) => ({ data: d }));
         if (width !== undefined) model.width = width;
@@ -1428,12 +1438,13 @@
       }
       if (visible !== undefined) v.setVisible(!!visible);
       if (x !== undefined) v.setX(Number(x));
-      if (y !== undefined) v.setY(Number(y));
+      if (y !== undefined) v.setY(-Number(y)); // y-down in Entry; tool takes stage coords (up = +)
       if (isList && width !== undefined) v.setWidth(Number(width));
       if (isList && height !== undefined) v.setHeight(Number(height));
       v.updateView && v.updateView();
+      Entry.requestUpdate = true;
       Entry.stage.update();
-      return { name: v.name_, value: isList ? (v.array_ || []).map((d) => d.data) : v.getValue(), visible: v.isVisible() };
+      return { name: v.name_, x: v.getX(), y: -v.getY(), value: isList ? (v.array_ || []).map((d) => d.data) : v.getValue(), visible: v.isVisible() };
     }
     if (action === 'rename') {
       if (isList) V.changeListName(v, String(newName));

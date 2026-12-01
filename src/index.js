@@ -584,7 +584,7 @@ tool(
   [
     '변수/리스트/신호 관리.',
     "kind='variable'|'slide'|'list'|'message'. action='add'|'set'|'rename'|'delete'.",
-    "variable: value(초기값), visible(무대에 표시), x,y(표시 위치), scope('global' 또는 오브젝트 이름=그 오브젝트 전용 지역변수), isCloud(true면 클라우드 변수 — 작품이 공유된 뒤에도 값이 서버에 보존됨, 로컬 오프라인 테스트 중엔 일반 변수처럼 동작).",
+    "variable: value(초기값), visible(무대에 표시), x,y(변수 창 왼쪽 위 모서리의 무대 좌표, 위가 +. 예: 왼쪽 위 구석은 x:-230, y:125), scope('global' 또는 오브젝트 이름=그 오브젝트 전용 지역변수), isCloud(true면 클라우드 변수 — 작품이 공유된 뒤에도 값이 서버에 보존됨, 로컬 오프라인 테스트 중엔 일반 변수처럼 동작).",
     "realTime(true면 실시간 변수/리스트 — 엔트리 웹에 올린 작품에서 여러 사람이 같은 값을 실시간으로 공유. 전역(global)에서만 가능, isCloud와 함께 쓸 수 없음). 주의: 오프라인 앱은 엔트리 서버에 연결되지 않아 실시간 변수 값이 실행 중에 바뀌지 않습니다(처음 값 그대로). 실시간 변수를 쓰는 부분은 오프라인에서 검증할 수 없으니 엔트리 웹에 올려서 확인하도록 사용자에게 알리세요.",
     "slide: variable과 동일하되 무대에 슬라이더로 표시됨(kind만 다름).",
     'list: items(초기 항목 배열), visible, x, y, width, height.',
@@ -780,11 +780,8 @@ tool(
         if (t === 'click') await sleep(60);
         if (t === 'click' || t === 'mouse_up') await cdp.mouse('mouseReleased', cx, cy);
       } else if (t === 'text') {
-        await cdp.insertText(String(ev.text));
-        if (ev.submit !== false) {
-          await cdp.key('rawKeyDown', 13, 'Enter');
-          await cdp.key('keyUp', 13, 'Enter');
-        }
+        const ans = await bridge('submitAnswer', { text: String(ev.text), submit: ev.submit });
+        if (!ans.answered && ans.waiting === false) throw new Error(ans.note);
       } else throw new Error('알 수 없는 이벤트 type: ' + t);
       done.push(t);
     }
