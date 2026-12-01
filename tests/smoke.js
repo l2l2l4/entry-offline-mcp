@@ -96,6 +96,12 @@ const check = (name, fn) => Promise.resolve().then(fn).then(() => { results.push
       const r = await client.callTool({ name: 'entry_guide', arguments: {} });
       assert.ok(r.content[0].text.length > 5000);
     });
+    await check('style guide is served (entry_guide topic=style, human_style prompt)', async () => {
+      const r = await client.callTool({ name: 'entry_guide', arguments: { topic: 'style' } });
+      assert.ok(r.content[0].text.startsWith('# 사람처럼 만들기'));
+      const p = await client.getPrompt({ name: 'human_style', arguments: { request: 'test' } });
+      assert.ok(p.messages[0].content.text.includes('# 사람처럼 만들기'));
+    });
     try { await client.close(); } catch (e) {}
   }
 

@@ -117,7 +117,7 @@ Codex는 `config.toml`에 `command = 'node'`, `args = ['<받은 폴더>\src\inde
 - "엔트리파이썬으로 레이캐스팅 3D 미로 만들어줘"
 - "방금 만든 작품 실행해서 테스트하고 저장해줘"
 
-에이전트는 먼저 `entry_guide` 도구로 사용 설명서([GUIDE.md](GUIDE.md))를 읽고 작업합니다.
+에이전트는 먼저 `entry_guide` 도구로 사용 설명서([GUIDE.md](GUIDE.md))를 읽고 작업합니다. 새 작품을 만들거나 연출을 다듬을 때는 사람이 만든 작품 30개를 분석한 스타일 지침([GUIDE_STYLE.md](GUIDE_STYLE.md), `entry_guide`의 `topic:"style"`)도 읽습니다. 프롬프트를 지원하는 앱에서는 `human_style` 프롬프트로 직접 부를 수 있습니다.
 
 - MCP가 엔트리를 **원격 디버깅 포트를 켠 상태로** 실행해야 조작할 수 있습니다. 엔트리를 직접 켜 둔 상태라면 `entry_launch(restart=true)`로 다시 실행합니다(저장 안 된 작업은 미리 저장하세요).
 - 작업하는 동안 엔트리 창을 직접 클릭/편집하면 서로 꼬일 수 있으니 지켜보기만 하세요.

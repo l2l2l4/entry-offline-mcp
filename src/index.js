@@ -24,6 +24,7 @@ function getAssets() {
   return assets;
 }
 const GUIDE = fs.readFileSync(path.join(__dirname, '..', 'GUIDE.md'), 'utf8');
+const GUIDE_STYLE = fs.readFileSync(path.join(__dirname, '..', 'GUIDE_STYLE.md'), 'utf8');
 
 // ------------------------------------------------------------------ working folder (auto-created on first run)
 const os = require('os');
@@ -238,12 +239,46 @@ const server = new McpServer(
       'entry_set_script(python 또는 blocks)로 코드 작성 → entry_run + entry_screenshot/entry_runtime_state/entry_input으로 실제 실행해 검증 → entry_project(save). ' +
       '이미 만든 작품을 고칠 때는 entry_project(new)로 처음부터 다시 만들지 마세요(현재 작품이 사라집니다). 열려 있는 작품을 그대로 두거나 entry_project(open)으로 연 뒤, ' +
       '바뀐 오브젝트만 entry_update_object / entry_set_script / entry_object_assets / entry_data로 고치고 entry_project(save)하세요. ' +
+      '새 작품을 만들거나 움직임·연출·화면을 다듬기 전에는 entry_guide(topic="style")도 한 번 읽고 따르세요(사람이 만든 작품을 분석한 스타일 지침). ' +
       '블록 형식이 헷갈리면 entry_block_reference로 확인하세요.',
   }
 );
 
 // ---- guide
-tool(server, 'entry_guide', '엔트리 MCP 사용 설명서(좌표계, 블록 JSON 형식, 엔트리파이썬 문법, 고품질 작품 제작 팁). 분량이 많으니(약 26KB) 세션당 한 번만 읽고, 이후에는 기억해서 쓰세요.', {}, async () => text(GUIDE));
+tool(
+  server,
+  'entry_guide',
+  "엔트리 MCP 설명서. topic='main'(기본): 좌표계, 블록 JSON 형식, 엔트리파이썬 문법, 제작 팁(약 26KB). topic='style': 사람이 만든 작품 30개를 분석한 스타일 지침 — 부드러운 움직임 예시 코드, 코드 구조, 손맛, 화면 구성, 점검표(약 13KB). 새 작품을 만들거나 연출을 다듬기 전에 읽으세요. 각각 세션당 한 번만 읽고 이후에는 기억해서 쓰세요.",
+  { topic: z.enum(['main', 'style']).optional().describe("'main'(기본 설명서) 또는 'style'(사람처럼 만들기 지침)") },
+  async ({ topic }) => text(topic === 'style' ? GUIDE_STYLE : GUIDE)
+);
+
+// user-invocable prompt (shown as a slash command / prompt in MCP clients that support prompts)
+server.registerPrompt(
+  'human_style',
+  {
+    title: '사람처럼 엔트리 작품 만들기',
+    description: '사람이 만든 작품을 분석한 스타일 지침에 따라 엔트리 작품을 만들거나 다듬습니다.',
+    argsSchema: { request: z.string().optional().describe('만들거나 다듬을 작품 설명 (예: 소리로 길을 찾는 미로 게임)') },
+  },
+  ({ request }) => ({
+    messages: [
+      {
+        role: 'user',
+        content: {
+          type: 'text',
+          text: `아래 스타일 지침에 따라 엔트리 작품 작업을 해 주세요. 문법과 도구 사용법은 entry_guide(기본 설명서)를 따르세요.
+
+요청: ${request || '(아직 없음 — 무엇을 만들지 먼저 물어봐 주세요)'}
+
+---
+
+${GUIDE_STYLE}`,
+        },
+      },
+    ],
+  })
+);
 
 // ---- launch / status
 tool(

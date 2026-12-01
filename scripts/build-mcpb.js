@@ -43,7 +43,7 @@ function listTools() {
 (async () => {
   fs.rmSync(STAGE, { recursive: true, force: true });
   fs.mkdirSync(STAGE, { recursive: true });
-  for (const f of ['src', 'GUIDE.md', 'README.md', 'CHANGELOG.md', 'LICENSE', 'package.json']) copy(f);
+  for (const f of ['src', 'GUIDE.md', 'GUIDE_STYLE.md', 'README.md', 'CHANGELOG.md', 'LICENSE', 'package.json']) copy(f);
   fs.copyFileSync(path.join(ROOT, 'assets', 'icon.png'), path.join(STAGE, 'icon.png'));
 
   // production dependencies only
