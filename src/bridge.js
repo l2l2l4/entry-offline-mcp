@@ -3,7 +3,7 @@
 // It defines window.__entryMcp, a helper layer on top of the Entry (entryjs) runtime.
 // It must be plain browser JS (no require / import).
 (function () {
-  const VERSION = 35;
+  const VERSION = 36;
   if (window.__entryMcp && window.__entryMcp.VERSION === VERSION) return;
 
   const M = { VERSION };
@@ -1420,13 +1420,20 @@
         Entry.playground.reloadPlayground();
       } catch (e) {}
       const v = findVariable(model.id, isList ? 'list' : 'variable');
-      if (v && v.updateView) v.updateView();
+      if (!v) fail(`${isList ? '리스트' : '변수'} "${name}"를 만들지 못했습니다.`);
+      // Entry silently renames a new variable ("각" -> "각1") when ANY object already uses the name.
+      // Same-named locals of different objects are valid, and the same-scope case was handled above, so restore it.
+      if (v.name_ !== model.name) {
+        v.name_ = model.name;
+        V.updateList();
+      }
+      if (v.updateView) v.updateView();
       const res = { name: model.name, id: model.id, kind: model.variableType, scope: objectId ? 'local' : 'global' };
       if (isRealTime) { res.realTime = !!(v && v.isRealTime_); res.note = RT_NOTE; }
       return res;
     }
     const v = findVariable(name, isList ? 'list' : 'variable', objectId ? M.findObject(objectId) : null);
-    if (!v) fail(`${isList ? '리스트' : '변수'} "${name}"가 없습니다.`);
+    if (!v || (objectId && v.object_ !== objectId)) fail(`${isList ? '리스트' : '변수'} "${name}"가 ${objectId ? `"${M.findObject(objectId).name}"에 ` : ''}없습니다.`);
     if (action === 'set') {
       if (value !== undefined && !isList) {
         if (v.isRealTime_) v.value_ = value; // offline: setValue goes to the (absent) server, so set the stored initial value directly
