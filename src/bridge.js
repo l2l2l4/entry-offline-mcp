@@ -3,7 +3,7 @@
 // It defines window.__entryMcp, a helper layer on top of the Entry (entryjs) runtime.
 // It must be plain browser JS (no require / import).
 (function () {
-  const VERSION = 36;
+  const VERSION = 37;
   if (window.__entryMcp && window.__entryMcp.VERSION === VERSION) return;
 
   const M = { VERSION };
@@ -1036,6 +1036,15 @@
   };
 
   // ---------------------------------------------------------------- objects
+  // Families in Entry's textbox font menu. Any other name leaves the font menu blank in the editor
+  // (and falls back to a browser font), so resolve loose spellings ("NanumGothic") to the real family name.
+  const FONTS = ['Nanum Gothic', 'Nanum Myeongjo', 'Nanum Barun Pen', 'Nanum Pen Script', 'NanumSquareRound', 'MaruBuri', 'NotoSans', 'D2 Coding', 'yg-jalnan', 'designhouseOTFLight00', 'DungGeunMo', 'UhBeemysen'];
+  const fontKey = (s) => String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
+  M.fontFamily = function (name) {
+    const f = FONTS.find((x) => fontKey(x) === fontKey(name));
+    if (!f) fail(`글꼴 "${name}"는 엔트리 글상자에서 쓸 수 없습니다. 사용 가능: ${FONTS.join(', ')}`);
+    return f;
+  };
   M.applyObjectProps = async function (o, p) {
     const e = o.entity;
     if (p.name !== undefined) o.setName(String(p.name));
@@ -1070,7 +1079,7 @@
         o.setText && o.setText(String(p.text));
       }
       if (p.fontSize !== undefined) e.setFontSize(Number(p.fontSize));
-      if (p.fontFamily !== undefined) e.setFontType(String(p.fontFamily));
+      if (p.fontFamily !== undefined) e.setFontType(M.fontFamily(p.fontFamily));
       if (p.bold !== undefined) e.setFontBold(!!p.bold);
       if (p.italic !== undefined) e.setFontItalic(!!p.italic);
       if (p.underline !== undefined) e.setUnderLine(!!p.underline);
@@ -1165,7 +1174,7 @@
       name: t.name || text.slice(0, 20) || '글상자',
       text,
       options: {
-        font: t.font || `${t.fontSize || 20}px ${t.fontFamily || 'NanumGothic'}`,
+        font: t.font || `${t.fontSize || 20}px ${M.fontFamily(t.fontFamily || 'Nanum Gothic')}`,
         bold: !!t.bold,
         underLine: !!t.underline,
         italic: !!t.italic,

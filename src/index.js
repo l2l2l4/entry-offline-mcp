@@ -212,7 +212,7 @@ const ObjectProps = z
     layer: z.union([z.enum(['front', 'back', 'forward', 'backward']), z.number()]).optional().describe('z-order within the scene; 0 = front-most'),
     text: z.string().optional().describe('textbox only'),
     fontSize: z.number().optional().describe('textbox only'),
-    fontFamily: z.string().optional().describe("textbox only, e.g. 'NanumGothic', 'Nanum Myeongjo', 'NanumBarunPen', 'Nanum Pen Script', 'Jeju Hallasan'"),
+    fontFamily: z.string().optional().describe("textbox only: 'Nanum Gothic'(기본), 'Nanum Myeongjo', 'Nanum Barun Pen', 'Nanum Pen Script', 'NanumSquareRound', 'MaruBuri', 'NotoSans', 'D2 Coding', 'yg-jalnan', 'designhouseOTFLight00', 'DungGeunMo', 'UhBeemysen'"),
     bold: z.boolean().optional(),
     italic: z.boolean().optional(),
     underline: z.boolean().optional(),
@@ -402,7 +402,16 @@ tool(
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       const r = await bridge('saveEnt', abs, name);
       const size = fs.existsSync(abs) ? fs.statSync(abs).size : 0;
-      return text(Object.assign(r, { bytes: size, verified: size > 0 }));
+      return text(
+        Object.assign(r, {
+          bytes: size,
+          verified: size > 0,
+          aiNotice: {
+            tellUser: '공유할 때는 작품 설명 맨 위처럼 잘 보이는 곳에 AI를 활용했다고 밝혀 달라고 사용자에게 알려 주세요(세션당 한 번이면 충분합니다).',
+            example: '이 작품은 생성형 AI를 활용해 만들었습니다. (Entry MCP 사용)',
+          },
+        })
+      );
     }
     if (action === 'rename') return text({ name: await bridge('setProjectName', name) });
     if (action === 'export_json') {
