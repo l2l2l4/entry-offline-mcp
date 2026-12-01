@@ -3,7 +3,7 @@
 // It defines window.__entryMcp, a helper layer on top of the Entry (entryjs) runtime.
 // It must be plain browser JS (no require / import).
 (function () {
-  const VERSION = 33;
+  const VERSION = 34;
   if (window.__entryMcp && window.__entryMcp.VERSION === VERSION) return;
 
   const M = { VERSION };
@@ -1357,7 +1357,7 @@
   }
 
   // ---------------------------------------------------------------- data (variables / lists / messages)
-  M.dataOp = async function ({ action, kind, name, newName, value, items, scope, visible, x, y, width, height, isCloud }) {
+  M.dataOp = async function ({ action, kind, name, newName, value, items, scope, visible, x, y, width, height, isCloud, isRealTime }) {
     await M.ensureStopped();
     const V = vc();
     if (kind === 'message') {
@@ -1387,13 +1387,16 @@
       const o = M.findObject(scope);
       objectId = o.id;
     }
+    if (isRealTime && objectId) fail('실시간 변수/리스트는 전역(global)으로만 만들 수 있습니다.');
+    if (isRealTime && isCloud) fail('실시간(real_time)과 공유(is_cloud)는 함께 쓸 수 없습니다. 하나만 고르세요.');
+    const RT_NOTE = '실시간 변수는 엔트리 서버에 값을 저장합니다. 오프라인 앱에서는 서버에 연결되지 않아 실행 중에 값이 바뀌지 않으니(처음 값 그대로), 이 부분은 엔트리 웹에 올려서 확인하세요.';
     if (action === 'add') {
       const exist = findVariable(name, isList ? 'list' : 'variable', objectId ? M.findObject(objectId) : null);
       if (exist && (exist.object_ || null) === objectId) {
         // update instead of duplicate
         return M.dataOp({ action: 'set', kind, name, value, items, scope, visible, x, y, width, height });
       }
-      const model = { name: String(name), id: hash(), variableType: isList ? 'list' : kind === 'slide' ? 'slide' : 'variable', value: value !== undefined ? value : 0, visible: visible !== undefined ? !!visible : true, object: objectId, isCloud: !!isCloud };
+      const model = { name: String(name), id: hash(), variableType: isList ? 'list' : kind === 'slide' ? 'slide' : 'variable', value: value !== undefined ? value : 0, visible: visible !== undefined ? !!visible : true, object: objectId, isCloud: !!isCloud, isRealTime: !!isRealTime };
       if (x !== undefined) model.x = x;
       if (y !== undefined) model.y = y;
       if (isList) {
@@ -1408,12 +1411,17 @@
       } catch (e) {}
       const v = findVariable(model.id, isList ? 'list' : 'variable');
       if (v && v.updateView) v.updateView();
-      return { name: model.name, id: model.id, kind: model.variableType, scope: objectId ? 'local' : 'global' };
+      const res = { name: model.name, id: model.id, kind: model.variableType, scope: objectId ? 'local' : 'global' };
+      if (isRealTime) { res.realTime = !!(v && v.isRealTime_); res.note = RT_NOTE; }
+      return res;
     }
     const v = findVariable(name, isList ? 'list' : 'variable', objectId ? M.findObject(objectId) : null);
     if (!v) fail(`${isList ? '리스트' : '변수'} "${name}"가 없습니다.`);
     if (action === 'set') {
-      if (value !== undefined && !isList) v.setValue(value);
+      if (value !== undefined && !isList) {
+        if (v.isRealTime_) v.value_ = value; // offline: setValue goes to the (absent) server, so set the stored initial value directly
+        else v.setValue(value);
+      }
       if (items !== undefined && isList) {
         v.array_ = items.map((d) => ({ data: d }));
         v.updateView && v.updateView();

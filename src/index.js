@@ -585,6 +585,7 @@ tool(
     '변수/리스트/신호 관리.',
     "kind='variable'|'slide'|'list'|'message'. action='add'|'set'|'rename'|'delete'.",
     "variable: value(초기값), visible(무대에 표시), x,y(표시 위치), scope('global' 또는 오브젝트 이름=그 오브젝트 전용 지역변수), isCloud(true면 클라우드 변수 — 작품이 공유된 뒤에도 값이 서버에 보존됨, 로컬 오프라인 테스트 중엔 일반 변수처럼 동작).",
+    "realTime(true면 실시간 변수/리스트 — 엔트리 웹에 올린 작품에서 여러 사람이 같은 값을 실시간으로 공유. 전역(global)에서만 가능, isCloud와 함께 쓸 수 없음). 주의: 오프라인 앱은 엔트리 서버에 연결되지 않아 실시간 변수 값이 실행 중에 바뀌지 않습니다(처음 값 그대로). 실시간 변수를 쓰는 부분은 오프라인에서 검증할 수 없으니 엔트리 웹에 올려서 확인하도록 사용자에게 알리세요.",
     "slide: variable과 동일하되 무대에 슬라이더로 표시됨(kind만 다름).",
     'list: items(초기 항목 배열), visible, x, y, width, height.',
     'message: name만.',
@@ -604,8 +605,9 @@ tool(
     width: z.number().optional(),
     height: z.number().optional(),
     is_cloud: z.boolean().optional().describe('true면 클라우드 변수로 생성 (variable/slide만 해당)'),
+    real_time: z.boolean().optional().describe('true면 실시간 변수/리스트로 생성 (variable/slide/list, 전역만). 오프라인에선 값이 바뀌지 않음'),
   },
-  async (a) => text(await bridge('dataOp', Object.assign({}, a, { newName: a.new_name, isCloud: a.is_cloud })))
+  async (a) => text(await bridge('dataOp', Object.assign({}, a, { newName: a.new_name, isCloud: a.is_cloud, isRealTime: a.real_time })))
 );
 
 // ---- functions

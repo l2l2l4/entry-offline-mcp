@@ -30,6 +30,7 @@
    - 배경은 `kind:"background"`로 검색해서 추가 (자동으로 맨 뒤 + 잠금)
    - 글상자(`source:"textbox"`)로 제목/점수/안내문 UI 구성
 4. 데이터: `entry_data`로 변수(초기값, 무대 표시 여부/위치), 리스트(items), 신호. 이미 있는 리스트 내용 전체 교체는 `{kind:"list", action:"set", name, items:[...]}` (수천 칸도 가능).
+   - 여러 사람이 같은 값을 쓰는 **실시간 변수/리스트**는 `real_time:true`(전역만), 서버에 값을 남기는 **공유 변수**는 `is_cloud:true`. 둘 다 엔트리 서버에 저장되므로 오프라인 앱에서는 실행 중 값이 바뀌지 않는다(실시간) — 이 부분은 오프라인에서 검증할 수 없으니 사용자에게 엔트리 웹에 올려 확인하라고 알린다.
 5. 코드: `entry_set_script` (python 또는 blocks). **결과의 warnings / created를 반드시 확인.**
 6. 검증: `entry_run` (스크린샷+상태) → `entry_input`(키/클릭/대답 입력) → `entry_runtime_state` → 문제 수정 반복
 7. `entry_project {action:"save"}` → 저장. 최종 화면은 `entry_screenshot {save_as}`로 남길 수 있음.
