@@ -10,6 +10,8 @@ const { z } = require('zod');
 const { CdpClient, KEY_NAMES } = require('./cdp');
 const { AssetLibrary } = require('./assets');
 const { findEntryExe, findEntryAsar, isEntryProcessRunning, killEntry, startEntry, sleep } = require('./launcher');
+const { inspectEnt, pruneTemp, tempRel } = require('./entfile');
+const audio = require('./audio');
 
 const PORT = Number(process.env.ENTRY_DEBUG_PORT || 9333);
 const cdp = new CdpClient(PORT);
@@ -104,6 +106,12 @@ async function ensureConnected() {
 const NO_READY_WAIT = new Set(['isReady', 'findModal', 'dismissAlert', 'clickModal', 'stageRect', 'forceRender', 'captureStage']);
 
 async function bridge(fn, ...args) {
+  return bridgeT(120000, fn, ...args);
+}
+// time limit for opening / saving: big projects (tens of MB) need minutes
+const fileTimeout = (bytes) => Math.min(600000, 120000 + Math.round((Number(bytes) || 0) / 1048576) * 2500);
+
+async function bridgeT(timeoutMs, fn, ...args) {
   await ensureConnected();
   if (!NO_READY_WAIT.has(fn)) {
     // Entry may still be booting right after entry_launch: wait a little instead of failing with an internal error
@@ -116,7 +124,66 @@ async function bridge(fn, ...args) {
       await sleep(500);
     }
   }
-  return cdp.call(fn, ...args);
+  return cdp.callT(timeoutMs, fn, ...args);
+}
+
+// a project file the user named: relative paths are looked up in the work folder (projects, then home)
+function resolveEnt(p) {
+  let abs = findInput(p, ['projects', 'home']);
+  if (!fs.existsSync(abs) && fs.existsSync(abs + '.ent')) abs += '.ent';
+  if (!fs.existsSync(abs)) throw new Error('파일 없음: ' + abs);
+  return abs;
+}
+// local path of a picture / sound file of the open project
+function localAssetFile(u, tempRoot) {
+  if (!u) return null;
+  let s = String(u);
+  if (/^file:/i.test(s)) s = decodeURI(s.replace(/^file:\/*/i, process.platform === 'win32' ? '' : '/'));
+  if (path.isAbsolute(s) && fs.existsSync(s)) return s;
+  const rel = tempRel(s);
+  if (rel && tempRoot) {
+    const p = path.join(path.dirname(tempRoot), rel);
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+// non-mp3 sounds of the open project → mp3, keeping each sound's id and name
+async function convertSounds(object) {
+  const { tempRoot, sounds } = await bridge('soundList', object || null);
+  const todo = sounds.filter((s) => !audio.isMp3(s.ext ? 'x' + (String(s.ext).startsWith('.') ? s.ext : '.' + s.ext) : s.fileurl || ''));
+  const converted = [];
+  const failed = [];
+  const byObj = new Map();
+  const temps = [];
+  try {
+    for (const s of todo) {
+      const src = localAssetFile(s.fileurl, tempRoot) || localAssetFile(s.path, tempRoot);
+      if (!src) {
+        failed.push({ object: s.objectName, sound: s.name, error: '원본 파일을 찾지 못함' });
+        continue;
+      }
+      try {
+        const mp3 = await audio.toTempMp3(src);
+        temps.push(mp3);
+        if (!byObj.has(s.object)) byObj.set(s.object, []);
+        byObj.get(s.object).push({ ref: s.id, file: mp3, label: s.objectName + '/' + s.name });
+      } catch (e) {
+        failed.push({ object: s.objectName, sound: s.name, error: e.message });
+      }
+    }
+    for (const [obj, items] of byObj) {
+      try {
+        await bridge('replaceAssets', obj, 'sound', items.map(({ ref, file }) => ({ ref, file })));
+        items.forEach((it) => converted.push(it.label));
+      } catch (e) {
+        items.forEach((it) => failed.push({ sound: it.label, error: e.message }));
+      }
+    }
+  } finally {
+    temps.forEach(audio.cleanupTemp);
+  }
+  return { checked: sounds.length, converted: converted.length, list: converted.slice(0, 50), failed: failed.length ? failed : undefined, note: converted.length ? 'ID와 이름은 그대로입니다. 저장(entry_project save, prune=true 권장)하면 옛 wav 파일은 빠집니다.' : todo.length ? undefined : 'mp3가 아닌 소리가 없습니다.' };
 }
 
 function tool(server, name, description, schema, handler) {
@@ -284,32 +351,31 @@ ${GUIDE_STYLE}`,
 tool(
   server,
   'entry_launch',
-  'Entry 오프라인 앱을 원격 디버깅 포트로 실행하고 연결합니다. 이미 연결 가능하면 그대로 연결합니다. Entry가 디버그 포트 없이 실행 중이면 restart=true가 필요합니다(앱 강제 종료 → 저장 안 된 작업 손실 가능, 사용자 확인 후 사용). 시작 시 "작품 복구" 대화상자가 뜨면 recovery 옵션으로 처리합니다.',
+  'Entry 오프라인 앱을 원격 디버깅 포트로 실행하고 연결합니다. 이미 연결 가능하면 그대로 연결합니다. Entry가 디버그 포트 없이 실행 중이면 restart=true가 필요합니다(앱 강제 종료 → 저장 안 된 작업 손실 가능, 사용자 확인 후 사용). restart=true는 이미 연결돼 있어도 앱을 껐다 켭니다. 시작 시 "작품 복구" 대화상자가 뜨면 recovery 옵션으로 처리합니다.',
   {
-    restart: z.boolean().optional().describe('실행 중인 Entry를 강제 종료 후 디버그 모드로 재실행'),
+    restart: z.boolean().optional().describe('실행 중인 Entry를 강제 종료 후 디버그 모드로 재실행 (연결돼 있어도 재시작)'),
     recovery: z.enum(['ask', 'restore', 'discard']).optional().describe("시작 시 '작품 복구' 대화상자 처리: ask(그대로 두고 보고), restore(복구=확인), discard(취소). 기본 ask"),
-    open_file: z.string().optional().describe('실행하면서 열 .ent 파일 경로'),
+    open_file: z.string().optional().describe('엔트리가 준비되면 열 .ent 파일 경로 (상대경로는 작업폴더/projects 기준)'),
   },
   async ({ restart, recovery = 'ask', open_file }) => {
     const notes = [];
-    if (!(await cdp.isPortOpen())) {
+    const openPath = open_file ? resolveEnt(open_file) : null;
+    if (!(await cdp.isPortOpen()) || restart) {
       const running = await isEntryProcessRunning();
       if (running && !restart) {
         return errorResult(new Error(`Entry가 이미 디버그 포트 없이 실행 중입니다. 사용자에게 저장 여부를 확인한 뒤 restart=true로 다시 호출하세요.`));
       }
       if (running) {
+        cdp.close();
         await killEntry();
-        await sleep(1500);
+        for (let i = 0; i < 40 && ((await isEntryProcessRunning()) || (await cdp.isPortOpen())); i++) await sleep(250);
+        await sleep(800);
         notes.push('기존 Entry 프로세스를 종료했습니다.');
       }
       const exe = findEntryExe();
       if (!exe) throw new Error('엔트리 오프라인 실행 파일을 찾지 못했습니다. 환경변수 ENTRY_PATH로 경로를 지정하세요 (Windows: C:\\entry\\Entry.exe, macOS: /Applications/Entry.app).');
-      startEntry(exe, PORT, open_file);
+      startEntry(exe, PORT);
       notes.push(`Entry 실행: ${exe} (port ${PORT})`);
-    } else if (open_file) {
-      await ensureConnected();
-      await cdp.call('openEnt', open_file);
-      notes.push('파일 열기: ' + open_file);
     }
     let st = await waitReady();
     // first run on a fresh install: Entry asks which "환경" to use. The MCP needs the full-featured one (기본형).
@@ -333,20 +399,32 @@ tool(
       const modal = st.modal || (await cdp.call('findModal').catch(() => null));
       return text({ connected: true, ready: false, modal, notes, message: '엔트리가 아직 준비되지 않았습니다.' + (modal ? ' 화면에 대화상자가 열려 있습니다.' : ' 잠시 후 entry_status로 다시 확인하세요.'), workspace: Object.assign({ createdNow: firstRun }, DIRS) });
     }
+    // open the file only now that Entry is ready (opening earlier hits a half-loaded app)
+    if (openPath) {
+      await bridgeT(fileTimeout(fs.statSync(openPath).size), 'openEnt', openPath);
+      notes.push('파일 열기: ' + openPath);
+    }
     const summary = await cdp.call('summary', { brief: true });
     return text({ connected: true, ready: st.ready, notes, workspace: Object.assign({ createdNow: firstRun }, DIRS), project: summary });
   }
 );
 
-tool(server, 'entry_status', '연결 상태, 작업 폴더 경로, 현재 작품 요약(장면/오브젝트 이름/변수/신호/함수, 코딩 모드, 실행 상태)을 봅니다.', {}, async () => {
-  const port = await cdp.isPortOpen();
-  if (!port) return text({ connected: false, entryRunning: await isEntryProcessRunning(), workspace: DIRS, hint: 'entry_launch를 호출하세요.' });
-  await ensureConnected();
-  const ready = await cdp.call('isReady');
-  const modal = await cdp.call('findModal');
-  const summary = ready ? await cdp.call('summary', { brief: true }) : null;
-  return text({ connected: true, ready, modal, workspace: DIRS, project: summary });
-});
+const INCLUDE = z.array(z.enum(['variables', 'lists', 'messages', 'functions', 'watermark', 'all'])).optional().describe('요약에 더 넣을 것: variables(값 포함), lists(앞 50개), messages, functions, watermark, all');
+tool(
+  server,
+  'entry_status',
+  '연결 상태, 작업 폴더 경로, 현재 작품 요약(장면별 오브젝트 이름, 개수, 코딩 모드, 실행 상태)을 봅니다. 변수·리스트·신호·함수 목록은 include로 요청하고, scene으로 한 장면만 볼 수 있습니다.',
+  { include: INCLUDE, scene: z.string().optional().describe('이 장면만 (이름 또는 id)') },
+  async ({ include, scene }) => {
+    const port = await cdp.isPortOpen();
+    if (!port) return text({ connected: false, entryRunning: await isEntryProcessRunning(), workspace: DIRS, hint: 'entry_launch를 호출하세요.' });
+    await ensureConnected();
+    const ready = await cdp.call('isReady');
+    const modal = await cdp.call('findModal');
+    const summary = ready ? await cdp.call('summary', { brief: true, include, scene }) : null;
+    return text({ connected: true, ready, modal, workspace: DIRS, project: summary });
+  }
+);
 
 // ---- project
 tool(
@@ -356,7 +434,7 @@ tool(
     '작품 단위 작업.',
     "action='new': 새 작품(기본 엔트리봇 포함, empty=true면 오브젝트 모두 제거). 현재 작품은 저장하지 않으면 사라짐. 이미 만든 작품을 고치는 중이면 new를 쓰지 말고 open + 오브젝트 단위 수정(entry_update_object / entry_set_script / entry_object_assets)을 쓰세요.",
     "action='open': .ent 파일 열기(path; 상대경로는 작업폴더/projects 기준).",
-    "action='save': .ent 파일로 저장. path 생략 시 작업폴더/projects/<작품이름>.ent. 상대경로는 작업폴더/projects 기준. name을 주면 작품 이름도 변경.",
+    "action='save': .ent 파일로 저장. path 생략 시 작업폴더/projects/<작품이름>.ent. 상대경로는 작업폴더/projects 기준. name을 주면 작품 이름도 변경. 저장 뒤 파일을 다시 읽어 검사한 결과(verify: 빠진 파일, 끊긴 블록 참조, 개수 비교, 안 쓰는 파일)와 웹 업로드 경고(wav 소리 등)를 돌려줍니다. 첫 장면을 선택한 상태로 저장합니다(first_scene=false로 끔). prune=true면 작품이 안 쓰는 옛 그림·소리 파일을 작업폴더/backup으로 옮긴 뒤 저장해 파일을 줄입니다. 열었을 때와 값이 다른 변수가 있으면 valuesChanged로 알려 주고, restore_values=true면 그 값으로 되돌린 뒤 저장합니다.",
     "action='rename': 작품 이름 변경(name).",
     "action='export_json': 엔트리 원본 project JSON 전체를 반환(고급 편집용, path를 주면 파일로 저장).",
     "action='import_json': project JSON(json 문자열 또는 json_path 파일)을 그대로 불러오기.",
@@ -368,8 +446,11 @@ tool(
     empty: z.boolean().optional(),
     json: z.string().optional(),
     json_path: z.string().optional(),
+    prune: z.boolean().optional().describe('save: 안 쓰는 파일을 백업 폴더로 옮긴 뒤 저장'),
+    first_scene: z.boolean().optional().describe('save: 첫 장면을 선택한 상태로 저장 (기본 true)'),
+    restore_values: z.boolean().optional().describe('save: 테스트로 바뀐 변수/리스트 값을 연 때의 값으로 되돌린 뒤 저장'),
   },
-  async ({ action, path: p, name, empty, json, json_path }) => {
+  async ({ action, path: p, name, empty, json, json_path, prune, first_scene, restore_values }) => {
     if (action === 'new') {
       // how much work is about to be thrown away? (objects that already have code)
       let hadCode = 0;
@@ -387,10 +468,8 @@ tool(
     }
     if (action === 'open') {
       if (!p) throw new Error('path가 필요합니다. (상대경로면 ' + DIRS.projects + ' 기준)');
-      let abs = findInput(p, ['projects', 'home']);
-      if (!fs.existsSync(abs) && fs.existsSync(abs + '.ent')) abs += '.ent';
-      if (!fs.existsSync(abs)) throw new Error('파일 없음: ' + abs);
-      return text(await bridge('openEnt', abs));
+      const abs = resolveEnt(p);
+      return text(await bridgeT(fileTimeout(fs.statSync(abs).size), 'openEnt', abs));
     }
     if (action === 'save') {
       let abs = p ? wpath(p, 'projects') : null;
@@ -400,18 +479,48 @@ tool(
       }
       if (!abs.toLowerCase().endsWith('.ent')) abs += '.ent';
       fs.mkdirSync(path.dirname(abs), { recursive: true });
-      const r = await bridge('saveEnt', abs, name);
-      const size = fs.existsSync(abs) ? fs.statSync(abs).size : 0;
-      return text(
-        Object.assign(r, {
-          bytes: size,
-          verified: size > 0,
-          aiNotice: {
-            tellUser: '공유할 때는 작품 설명 맨 위처럼 잘 보이는 곳에 AI를 활용했다고 밝혀 달라고 사용자에게 알려 주세요(세션당 한 번이면 충분합니다).',
-            example: '이 작품은 생성형 AI를 활용해 만들었습니다. (Entry MCP 사용)',
-          },
-        })
-      );
+      const pre = await bridge('projectFiles');
+      let pruned;
+      if (prune) {
+        if (pre.tempRoot && fs.existsSync(pre.tempRoot)) {
+          const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '_').slice(0, 15);
+          pruned = pruneTemp(pre.tempRoot, pre.keep, path.join(HOME, 'backup', safeName(path.basename(abs, '.ent')) + '_' + stamp, 'temp'));
+        } else pruned = { moved: 0, note: '작품에 사용자 그림·소리 파일이 없어 정리할 임시 폴더를 찾지 못했습니다.' };
+      }
+      const refs = await bridge('checkRefs').catch(() => null);
+      const oldSize = fs.existsSync(abs) ? fs.statSync(abs).size : 0;
+      const r = await bridgeT(fileTimeout(oldSize + 50 * 1048576), 'saveEnt', abs, name, { firstScene: first_scene !== false, restoreValues: !!restore_values });
+      const stat = fs.existsSync(abs) ? fs.statSync(abs) : null;
+      const out = Object.assign({}, r, { bytes: stat ? stat.size : 0, mb: stat ? Math.round((stat.size / 1048576) * 10) / 10 : 0, modified: stat ? stat.mtime.toISOString() : null });
+      if (pruned) out.pruned = pruned;
+      // read the written file back: is everything the project uses really in it?
+      try {
+        const info = inspectEnt(abs);
+        const c = r.counts || pre.counts;
+        const mismatch = {};
+        ['scenes', 'objects', 'pictures', 'sounds', 'messages', 'functions'].forEach((k) => {
+          if (c[k] !== undefined && info[k] !== c[k]) mismatch[k] = { editor: c[k], file: info[k] };
+        });
+        const listsMissing = (c.lists || []).filter((n) => !info.listNames.includes(n));
+        const verify = { ok: !info.missingFiles.length && !Object.keys(mismatch).length && !listsMissing.length && !(refs && refs.totalProblems), pictures: info.pictures, sounds: info.sounds, lists: info.listNames.length };
+        if (info.missingFiles.length) verify.missingFiles = info.missingFiles.slice(0, 20);
+        if (Object.keys(mismatch).length) verify.countMismatch = mismatch;
+        if (listsMissing.length) verify.listsMissing = listsMissing;
+        if (refs && refs.totalProblems) verify.brokenRefs = { total: refs.totalProblems, first: refs.problems.slice(0, 10), hint: 'entry_object_assets check_refs로 전체 목록을 볼 수 있습니다.' };
+        if (info.unusedFiles) verify.unusedFiles = { count: info.unusedFiles, mb: info.unusedMb, hint: prune ? undefined : '작품이 쓰지 않는 옛 파일도 함께 저장됐습니다. prune=true로 저장하면 백업 폴더로 옮긴 뒤 저장해 크기가 줄어듭니다.' };
+        out.verify = verify;
+        const web = [];
+        if (info.nonMp3Sounds.length) web.push(`mp3가 아닌 소리 ${info.nonMp3Sounds.length}개(${info.nonMp3Sounds.slice(0, 5).map((s) => s.object + '/' + s.sound + s.ext).join(', ')}${info.nonMp3Sounds.length > 5 ? ' …' : ''})는 엔트리 웹에 올리면 소리가 나지 않을 수 있습니다. entry_object_assets convert_sounds로 mp3로 바꾸세요.`);
+        if (info.bigSounds.length) web.push(`5MB가 넘는 소리 ${info.bigSounds.length}개: ${info.bigSounds.slice(0, 5).map((s) => `${s.object}/${s.sound}(${s.mb}MB)`).join(', ')}`);
+        if (web.length) out.webWarnings = web;
+      } catch (e) {
+        out.verify = { ok: false, error: '저장한 파일을 다시 읽지 못했습니다: ' + e.message };
+      }
+      out.aiNotice = {
+        tellUser: '공유할 때는 작품 설명 맨 위처럼 잘 보이는 곳에 AI를 활용했다고 밝혀 달라고 사용자에게 알려 주세요(세션당 한 번이면 충분합니다).',
+        example: '이 작품은 생성형 AI를 활용해 만들었습니다. (Entry MCP 사용)',
+      };
+      return text(out);
     }
     if (action === 'rename') return text({ name: await bridge('setProjectName', name) });
     if (action === 'export_json') {
@@ -428,7 +537,7 @@ tool(
     if (action === 'import_json') {
       const src = json || (json_path ? fs.readFileSync(findInput(json_path, ['json', 'home']), 'utf8') : null);
       if (!src) throw new Error('json 또는 json_path가 필요합니다.');
-      return text(await bridge('loadProjectJson', JSON.parse(src)));
+      return text(await bridgeT(fileTimeout(src.length), 'loadProjectJson', JSON.parse(src)));
     }
   }
 );
@@ -566,22 +675,57 @@ tool(
   server,
   'entry_object_assets',
   [
-    '오브젝트의 모양(picture)/소리(sound) 관리.',
+    '오브젝트의 모양(picture)/소리(sound) 관리. 다른 장면의 오브젝트도 그 장면으로 잠시 옮겨 가서 처리합니다.',
     "add_picture: library_ids(entry_search_assets kind=picture의 id) 또는 files(로컬 이미지 경로; 상대경로는 작업폴더/images 기준).",
-    "add_sound: library_ids(kind=sound의 id) 또는 files(mp3/wav 경로; 상대경로는 작업폴더/sounds 기준).",
+    "add_sound: library_ids(kind=sound의 id) 또는 files(소리 파일 경로; 상대경로는 작업폴더/sounds 기준). mp3가 아닌 파일(wav 등)은 엔트리 웹에서 소리가 안 날 수 있어 mp3로 바꿔 넣습니다(keep_original=true면 그대로).",
     'remove_picture / remove_sound / rename_picture / rename_sound: name(현재 이름) [+ new_name].',
+    "replace_picture / replace_sound: 이름(name)으로 찾은 모양/소리의 파일만 바꿉니다(files[0]). ID와 이름이 그대로라 블록 연결이 끊기지 않습니다. 여러 개는 replacements=[{name, file}]. 그림 크기·썸네일·소리 길이도 갱신됩니다. 지우고 다시 넣으면 ID가 바뀌어 그 모양/소리를 가리키던 블록이 끊기니 파일 교체에는 이것을 쓰세요.",
+    "convert_sounds: mp3가 아닌 소리를 ID를 유지한 채 mp3로 바꿉니다(object 생략 시 작품 전체).",
+    "check_refs: 없는 모양·소리·변수·리스트·신호·장면·오브젝트·함수를 가리키는 블록 목록(object 생략 시 작품 전체).",
   ].join('\n'),
   {
-    object: z.string(),
-    action: z.enum(['add_picture', 'add_sound', 'remove_picture', 'remove_sound', 'rename_picture', 'rename_sound']),
+    object: z.string().optional().describe('오브젝트 이름 또는 id (convert_sounds / check_refs는 생략하면 작품 전체)'),
+    action: z.enum(['add_picture', 'add_sound', 'remove_picture', 'remove_sound', 'rename_picture', 'rename_sound', 'replace_picture', 'replace_sound', 'convert_sounds', 'check_refs']),
     library_ids: z.array(z.string()).optional(),
     files: z.array(z.string()).optional(),
     name: z.string().optional(),
     new_name: z.string().optional(),
+    replacements: z.array(z.object({ name: z.string(), file: z.string() })).optional().describe('replace_*: 여러 개를 한 번에 [{name, file}]'),
+    keep_original: z.boolean().optional().describe('add_sound: mp3로 바꾸지 않고 원본 형식 그대로 넣기'),
   },
-  async ({ object, action, library_ids = [], files = [], name, new_name }) => {
+  async ({ object, action, library_ids = [], files = [], name, new_name, replacements, keep_original }) => {
+    if (action === 'check_refs') return text(await bridge('checkRefs', object || null));
+    if (action === 'convert_sounds') return text(await convertSounds(object));
+    if (!object) throw new Error('object가 필요합니다.');
+    const isSoundAction = action === 'add_sound' || action === 'replace_sound';
+    const kinds = isSoundAction ? ['sounds', 'home'] : ['images', 'home'];
+    if (action === 'replace_picture' || action === 'replace_sound') {
+      const list = replacements && replacements.length ? replacements : name && files.length ? [{ name, file: files[0] }] : null;
+      if (!list) throw new Error('name + files[0] 또는 replacements=[{name, file}]가 필요합니다.');
+      const items = list.map((it) => {
+        const f = findInput(it.file, kinds);
+        if (!fs.existsSync(f)) throw new Error('파일 없음: ' + f);
+        return { ref: it.name, file: f };
+      });
+      const temps = [];
+      try {
+        if (isSoundAction && !keep_original) {
+          for (const it of items) {
+            if (!audio.isMp3(it.file)) {
+              it.file = await audio.toTempMp3(it.file);
+              temps.push(it.file);
+            }
+          }
+        }
+        const r = await bridge('replaceAssets', object, isSoundAction ? 'sound' : 'picture', items);
+        if (temps.length) r.convertedToMp3 = temps.length;
+        return text(r);
+      } finally {
+        temps.forEach(audio.cleanupTemp);
+      }
+    }
     const a = library_ids.length ? getAssets() : null;
-    const absFiles = files.map((f) => findInput(f, action === 'add_sound' ? ['sounds', 'home'] : ['images', 'home']));
+    const absFiles = files.map((f) => findInput(f, kinds));
     absFiles.forEach((x) => {
       if (!fs.existsSync(x)) throw new Error('파일 없음: ' + x);
     });
@@ -599,7 +743,24 @@ tool(
         if (!x) throw new Error('소리를 찾을 수 없음: ' + id);
         return x;
       });
-      return text(await bridge('addSounds', object, { library: lib, files: absFiles }));
+      // wav etc. → mp3 (Entry's web player does not reliably play wav); the sound keeps the file's base name
+      const temps = [];
+      try {
+        const use = [];
+        for (const f of absFiles) {
+          if (keep_original || audio.isMp3(f)) use.push(f);
+          else {
+            const mp3 = await audio.toTempMp3(f);
+            temps.push(mp3);
+            use.push(mp3);
+          }
+        }
+        const r = await bridge('addSounds', object, { library: lib, files: use });
+        if (temps.length) r.convertedToMp3 = temps.map((t) => path.basename(t));
+        return text(r);
+      } finally {
+        temps.forEach(audio.cleanupTemp);
+      }
     }
     if (action === 'remove_picture') return text(await bridge('removeAsset', object, 'picture', name));
     if (action === 'remove_sound') return text(await bridge('removeAsset', object, 'sound', name));
@@ -704,9 +865,20 @@ tool(
 tool(
   server,
   'entry_get_script',
-  "오브젝트 코드 읽기. format='blocks'(compact JSON, entry_set_script에 그대로 넣을 수 있음) | 'python'(엔트리파이썬) | 'raw'(엔트리 원본 JSON).",
-  { object: z.string(), format: z.enum(['blocks', 'python', 'raw']).optional() },
-  async ({ object, format = 'blocks' }) => text(await bridge('getScript', object, format))
+  [
+    "오브젝트 코드 읽기. format='blocks'(compact JSON, entry_set_script에 그대로 넣을 수 있음) | 'python'(엔트리파이썬) | 'raw'(엔트리 원본 JSON).",
+    '긴 코드는 일부만 읽으세요: thread(스레드 번호 또는 [처음, 끝]), event(첫 블록 종류 예: when_message_cast, 또는 신호 이름), search(블록 JSON/파이썬에 든 글자). 결과가 max_chars(기본 40000자)를 넘으면 스레드 단위로 나눠 주고 nextOffset을 알려 줍니다(offset으로 이어 읽기).',
+  ].join('\n'),
+  {
+    object: z.string(),
+    format: z.enum(['blocks', 'python', 'raw']).optional(),
+    thread: z.union([z.number().int(), z.array(z.number().int()).length(2)]).optional(),
+    event: z.string().optional(),
+    search: z.string().optional(),
+    offset: z.number().int().optional(),
+    max_chars: z.number().int().optional(),
+  },
+  async ({ object, format = 'blocks', thread, event, search, offset, max_chars }) => text(await bridge('getScript', object, format, { thread, event, search, offset, maxChars: max_chars }))
 );
 
 tool(
@@ -741,22 +913,25 @@ tool(
 tool(
   server,
   'entry_run',
-  "작품 실행 제어. action='start'(시작하기 버튼), 'stop', 'restart'. wait_ms만큼 기다린 뒤 결과를 돌려주며, 에러/경고 로그는 항상 포함됩니다. 토큰 절약을 위해 screenshot/state는 기본 false — 눈으로 확인해야 할 때만 screenshot=true, 변수/오브젝트 값이 필요할 때만 state=true로 켜세요.",
-  { action: z.enum(['start', 'stop', 'restart']), wait_ms: z.number().int().optional(), screenshot: z.boolean().optional(), state: z.boolean().optional() },
-  async ({ action, wait_ms = 1000, screenshot = false, state = false }) => {
+  "작품 실행 제어. action='start'(시작하기 버튼), 'stop', 'restart'. 실행은 첫 장면에서 시작합니다(scene으로 장면 지정, scene='current'면 편집기에서 선택한 장면). 정지하면 실행 전 변수/리스트 값으로 되돌아갑니다. wait_ms만큼 기다린 뒤 결과를 돌려주며, 에러/경고 로그는 항상 포함됩니다. 토큰 절약을 위해 screenshot/state는 기본 false — 눈으로 확인해야 할 때만 screenshot=true, 변수/오브젝트 값이 필요할 때만 state=true로 켜세요.",
+  { action: z.enum(['start', 'stop', 'restart']), scene: z.string().optional().describe("시작할 장면 이름 (기본: 첫 장면, 'current': 지금 선택된 장면)"), wait_ms: z.number().int().optional(), screenshot: z.boolean().optional(), state: z.boolean().optional() },
+  async ({ action, scene, wait_ms = 1000, screenshot = false, state = false }) => {
     await ensureConnected();
     await sleep(50);
     const logStart = cdp.logs.length;
     const bridgeLogStart = await cdp.call('isReady').then(() => cdp.evaluate('window.__entryMcp.logs.length'));
-    if (action === 'stop') {
-      await bridge('stop');
-    } else {
-      if (action === 'restart') await bridge('stop');
-      await bridge('run');
+    const res = {};
+    if (action === 'stop' || action === 'restart') {
+      const s = await bridge('stop');
+      if (s.restoredValues) res.restoredValues = s.restoredValues;
+    }
+    if (action !== 'stop') {
+      const r = await bridge('run', { scene });
+      if (r.scene) res.scene = r.scene;
       if (wait_ms > 0) await sleep(Math.min(wait_ms, 60000));
     }
     const content = [];
-    const res = { engine: (await bridge('runtimeState')).engine };
+    res.engine = (await bridge('runtimeState', { objects: [] })).engine;
     if (state) Object.assign(res, await bridge('runtimeState'));
     const logs = cdp.logs.slice(logStart).filter((l) => /error|exception/i.test(l.level) && Date.now() - l.t < 120000);
     const toasts = await cdp.evaluate(`window.__entryMcp.logs.slice(${bridgeLogStart})`);
@@ -787,7 +962,13 @@ tool(
   }
 );
 
-tool(server, 'entry_runtime_state', '실행 상태 조회: 엔진 상태, 모든 변수/리스트 값, 각 오브젝트의 위치/크기/방향/모양/말풍선/복제본 수, 대답 값.', {}, async () => text(await bridge('runtimeState')));
+tool(
+  server,
+  'entry_runtime_state',
+  '실행 상태 조회: 엔진 상태, 변수/리스트 값, 지금 장면 오브젝트의 위치/크기/방향/모양/말풍선/복제본 수, 대답 값. variables/lists/objects에 이름 목록을 주면 그것만 돌려줍니다(하나라도 주면 주지 않은 항목은 빠짐 — 예: variables:["점수"]만 주면 점수 값만).',
+  { variables: z.array(z.string()).optional(), lists: z.array(z.string()).optional(), objects: z.array(z.string()).optional() },
+  async ({ variables, lists, objects }) => text(await bridge('runtimeState', { variables, lists, objects }))
+);
 
 tool(
   server,

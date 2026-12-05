@@ -3,7 +3,7 @@
 // It defines window.__entryMcp, a helper layer on top of the Entry (entryjs) runtime.
 // It must be plain browser JS (no require / import).
 (function () {
-  const VERSION = 37;
+  const VERSION = 38;
   if (window.__entryMcp && window.__entryMcp.VERSION === VERSION) return;
 
   const M = { VERSION };
@@ -137,6 +137,45 @@
     if (!r && !(opt && opt.optional)) fail(`장면 "${ref}"를 찾을 수 없습니다. 존재하는 장면: ${s.map((x) => x.name + '(' + x.id + ')').join(', ')}`);
     return r;
   };
+  // Picture/sound work on an object of another scene fails inside Entry ("reading 'style'" in
+  // updateThumbnailView): its list views are only built for the selected scene. Switch to the object's scene
+  // first; the returned function switches back.
+  async function enterObject(o) {
+    const prevScene = Entry.scene.selectedScene;
+    const prevObj = Entry.playground.object;
+    let switched = false;
+    if (o.scene && prevScene && prevScene !== o.scene) {
+      Entry.scene.selectScene(o.scene);
+      switched = true;
+      await sleep(120);
+    }
+    if (Entry.playground.object !== o) {
+      Entry.container.selectObject(o.id);
+      await sleep(60);
+    }
+    return async function restore() {
+      if (!switched) return;
+      try {
+        Entry.scene.selectScene(prevScene);
+        await sleep(80);
+        if (prevObj && prevObj.scene === prevScene) Entry.container.selectObject(prevObj.id);
+      } catch (e) {}
+    };
+  }
+  M.enterObject = enterObject;
+  const assetNames = (o) => ({ pictures: (o.pictures || []).map((p) => p.name), sounds: (o.sounds || []).map((s) => s.name) });
+  // run an asset operation in the object's scene; on failure report what the object really has now
+  async function withObject(o, what, fn) {
+    const restore = await enterObject(o);
+    try {
+      return await fn();
+    } catch (e) {
+      const now = assetNames(o);
+      fail(`${what} 실패: ${e.message}\n지금 "${o.name}"의 모양: ${now.pictures.join(', ') || '(없음)'} / 소리: ${now.sounds.join(', ') || '(없음)'} — 일부는 이미 들어갔을 수 있으니 목록을 보고 다시 시도하세요.`);
+    } finally {
+      await restore();
+    }
+  }
   function findVariable(ref, kind, obj) {
     const list = kind === 'list' ? vc().lists_ : vc().variables_;
     let cands = list.filter((v) => v.id_ === ref);
@@ -550,11 +589,164 @@
     return json.filter((t) => !isCommentThread(t)).map((t) => t.map((b) => M.compactBlock(b, ctx)));
   };
 
+  // ---------------------------------------------------------------- Python preprocessing
+  // blank out string contents and comments (same length) so brackets / colons can be scanned safely
+  function maskLine(l) {
+    let out = '';
+    let q = null;
+    for (let i = 0; i < l.length; i++) {
+      const c = l[i];
+      if (q) {
+        if (c === '\\' && i + 1 < l.length) {
+          out += '  ';
+          i++;
+          continue;
+        }
+        if (c === q) {
+          q = null;
+          out += c;
+        } else out += ' ';
+        continue;
+      }
+      if (c === '#') {
+        out += ' '.repeat(l.length - i);
+        break;
+      }
+      if (c === '"' || c === "'") q = c;
+      out += c;
+    }
+    return out;
+  }
+  M.maskLine = maskLine;
+  // Entry's parser rejects an if/elif/while condition that starts with "(" and closes it before the end
+  // ("if (a - b) >= 3:" → 문법에 맞지 않는 토큰). Wrapping the whole condition once more works.
+  function wrapCondition(line) {
+    const m = line.match(/^(\s*)(if|elif|while)\b\s*/);
+    if (!m) return line;
+    const mk = maskLine(line);
+    const start = m[0].length;
+    if (mk[start] !== '(') return line;
+    let depth = 0;
+    let close = -1;
+    let end = -1;
+    for (let i = start; i < mk.length; i++) {
+      const c = mk[i];
+      if (c === '(' || c === '[' || c === '{') depth++;
+      else if (c === ')' || c === ']' || c === '}') {
+        depth--;
+        if (depth === 0 && close < 0) close = i;
+      } else if (c === ':' && depth === 0) {
+        end = i;
+        break;
+      }
+    }
+    if (end < 0 || close < 0) return line;
+    const condEnd = mk.slice(0, end).replace(/\s+$/, '').length;
+    if (close === condEnd - 1) return line;
+    return line.slice(0, start) + '(' + line.slice(start, condEnd) + ')' + line.slice(condEnd);
+  }
+  M.wrapCondition = wrapCondition;
+  // Entry maps Entry.stop_sound() to "배경음악 멈추기" (stop_bgm) instead of "모든 소리 멈추기".
+  // Replace the calls by markers and turn them into the intended blocks after parsing.
+  const SILENT = '__MCP_SILENT__';
+  const STOP_BGM = '__MCP_STOP_BGM__';
+  function markSoundCalls(line) {
+    return line
+      .replace(/\bEntry\.stop_sound\(\s*(?:(["'])(all|thisOnly|other_objects)\1)?\s*\)/g, (s, q, t) => `Entry.print("${SILENT}${t || 'all'}")`)
+      .replace(/\bEntry\.stop_bgm\(\s*\)/g, `Entry.print("${STOP_BGM}")`);
+  }
+  function unmarkSoundCalls(threads, obj) {
+    const ctx = { object: obj, warnings: [], created: [], count: 0 };
+    const markerOf = (b) => {
+      if (!b || b.type !== 'dialog') return null;
+      const p = (b.params || [])[0];
+      const s = typeof p === 'string' ? p : p && p.type === 'text' ? (p.params || [])[0] : null;
+      return typeof s === 'string' && (s.startsWith(SILENT) || s === STOP_BGM) ? s : null;
+    };
+    const fixArr = (arr) => {
+      if (!Array.isArray(arr)) return;
+      for (let i = 0; i < arr.length; i++) {
+        const b = arr[i];
+        if (!b || typeof b !== 'object') continue;
+        const mk = markerOf(b);
+        if (mk) {
+          const nb = mk === STOP_BGM ? M.normalizeBlock({ type: 'stop_bgm' }, ctx) : M.normalizeBlock({ type: 'sound_silent_all', params: [mk.slice(SILENT.length) || 'all'] }, ctx);
+          if (b.x !== undefined) nb.x = b.x;
+          if (b.y !== undefined) nb.y = b.y;
+          arr[i] = nb;
+          continue;
+        }
+        (b.statements || []).forEach(fixArr);
+      }
+    };
+    (threads || []).forEach(fixArr);
+  }
+  // Entry's parser has no "elif" (it fails with "reading 'map'"). Rewrite each elif as an if inside else:
+  //   elif B:  →  else:
+  //                   if B:
+  // and indent the rest of that if-chain one level. map[i] = index of the user's line for output line i.
+  function expandElif(src) {
+    let lines = src.slice();
+    let map = src.map((l, i) => i);
+    const indentOf = (l) => l.match(/^\s*/)[0].length;
+    for (let guard = 0; guard < 1000; guard++) {
+      const e = lines.findIndex((l) => /^\s*elif\b/.test(maskLine(l)));
+      if (e < 0) break;
+      const ind = indentOf(lines[e]);
+      let j = e + 1;
+      while (j < lines.length) {
+        const l = lines[j];
+        if (!l.trim() || /^\s*#/.test(l)) {
+          j++;
+          continue;
+        }
+        const i2 = indentOf(l);
+        if (i2 > ind || (i2 === ind && /^\s*(elif|else)\b/.test(l))) j++;
+        else break;
+      }
+      // trailing blank / comment lines belong after the chain
+      while (j > e + 1 && (!lines[j - 1].trim() || /^\s*#/.test(lines[j - 1]))) j--;
+      const pad = ' '.repeat(ind);
+      const head = [pad + 'else:', pad + '    if' + lines[e].slice(ind + 4)];
+      const body = lines.slice(e + 1, j).map((l) => (l.trim() ? '    ' + l : l));
+      lines = lines.slice(0, e).concat(head, body, lines.slice(j));
+      map = map.slice(0, e).concat([map[e], map[e]], map.slice(e + 1, j), map.slice(j));
+    }
+    return { lines, map };
+  }
+  M.expandElif = expandElif;
+
+  // "for i in range(n)" becomes "n번 반복하기": i never gets a value (error, or silently a wrong global i)
+  function checkForRange(lines) {
+    for (let i = 0; i < lines.length; i++) {
+      const m = maskLine(lines[i]).match(/^(\s*)for\s+([\p{L}_][\p{L}\p{N}_]*)\s+in\s+range\s*\(/u);
+      if (!m || m[2] === '_') continue;
+      const ind = m[1].length;
+      const name = m[2];
+      const re = new RegExp('(^|[^\\p{L}\\p{N}_.])' + name + '(?![\\p{L}\\p{N}_])', 'u');
+      const sameLine = maskLine(lines[i]).replace(/^[^:]*:/, '');
+      const body = [];
+      if (sameLine.trim()) body.push([i, sameLine]);
+      for (let j = i + 1; j < lines.length; j++) {
+        if (!lines[j].trim()) continue;
+        if (lines[j].match(/^\s*/)[0].length <= ind) break;
+        body.push([j, maskLine(lines[j])]);
+      }
+      const hit = body.find(([, t]) => re.test(t));
+      if (hit) {
+        fail(`파이썬 변환 오류 (line ${hit[0] + 1}): for ${name} in range(...)의 ${name}는 엔트리에서 쓸 수 없습니다. 엔트리는 이 for 문을 'n번 반복하기'로 바꾸고 ${name}에 값을 넣지 않습니다. ` + `반복 앞에 ${name} = 0 을 두고 반복 안 끝에서 ${name} += 1 하세요 (for 문은 for _ in range(n) 처럼).\n> ${lines[hit[0]].trim()}`);
+      }
+    }
+  }
+
   // ---------------------------------------------------------------- Python <-> blocks
   M.pythonToThreads = function (code, obj) {
     if (obj) Entry.container.selectObject(obj.id);
     // keep line numbers: replace import lines by blank lines
-    const lines = String(code).replace(/\r\n/g, '\n').replace(/\t/g, '    ').split('\n').map((l) => (/^\s*(import|from)\s+\w+/.test(l) ? '' : l));
+    const userLines = String(code).replace(/\r\n/g, '\n').replace(/\t/g, '    ').split('\n').map((l) => (/^\s*(import|from)\s+\w+/.test(l) ? '' : l));
+    checkForRange(userLines);
+    const pre = expandElif(userLines);
+    const lines = pre.lines.map((l) => markSoundCalls(wrapCondition(l)));
     const header = '# ' + (obj ? obj.name : 'object') + '\n\nimport Entry\n\n';
     const text = header + lines.join('\n') + '\n';
     // Entry converts a variable that is read before its first assignment (in parse order) into a
@@ -634,16 +826,22 @@
         }
       }
       curThread = undefined;
-      return ep.Programs(asts);
+      const out = ep.Programs(asts);
+      unmarkSoundCalls(out, obj);
+      return out;
     } catch (e) {
       let line;
       try {
         if (e && e.loc && e.loc.line) line = toUserLine(curThread, e.loc.line);
         else if (e && e.line && e.line.start) line = toUserLine(curThread, e.line.start.line);
         if (line !== undefined && (line < 1 || line > lines.length + 1)) line = undefined;
+        if (line !== undefined && pre.map[line - 1] !== undefined) line = pre.map[line - 1] + 1; // back to the user's numbering
       } catch (x) {}
       const msg = [e.title, e.subject && '[' + e.subject + ']', e.keyword && "'" + e.keyword + "'", e.message].filter(Boolean).join(' ');
-      fail('파이썬 변환 오류' + (line !== undefined ? ` (line ${line})` : '') + ': ' + msg + (line !== undefined && lines[line - 1] !== undefined ? '\n> ' + lines[line - 1] : ''));
+      let hint = '';
+      const masked = userLines.map(maskLine).join('\n');
+      if (/(^|[^\w.])str\s*\(/.test(masked)) hint += '\n도움말: 엔트리파이썬은 str()을 지원하지 않습니다. "점수: " + 점수 처럼 그냥 +로 이으면 엔트리가 글자로 이어 붙입니다.';
+      fail('파이썬 변환 오류' + (line !== undefined ? ` (line ${line})` : '') + ': ' + msg + (line !== undefined && userLines[line - 1] !== undefined ? '\n> ' + userLines[line - 1] : '') + hint);
     }
   };
 
@@ -782,12 +980,19 @@
     return n;
   }
 
+  // Entry.engine.isState() matches by substring, so isState('stop') is already true while the engine is
+  // still 'stopping' (variables are restored only at the end of stopping). Compare the state exactly.
   M.ensureStopped = async function () {
-    if (Entry.engine.isState('run') || Entry.engine.isState('pause')) {
-      Entry.engine.toggleStop();
-      for (let i = 0; i < 30 && !Entry.engine.isState('stop'); i++) await sleep(100);
-      await sleep(200);
+    const st = () => Entry.engine.state;
+    if (st() === 'stop') {
+      M._runSnap = null; // stopped earlier (Entry restored the values then); later changes are deliberate
+      return;
     }
+    if (st() === 'run' || st() === 'pause') Entry.engine.toggleStop();
+    for (let i = 0; i < 100 && st() !== 'stop'; i++) await sleep(100);
+    if (st() !== 'stop') fail(`실행을 멈추지 못했습니다 (엔진 상태: ${st()}). 끝나지 않는 비동기 블록이 있을 수 있습니다. 잠시 뒤 entry_run stop을 다시 부르세요.`);
+    await sleep(150);
+    M.afterStop();
   };
 
   M.setScript = async function ({ object, blocks, python, mode }) {
@@ -799,6 +1004,7 @@
     const dataNames = () => new Set([...vc().variables_.map((v) => '변수:' + v.name_), ...vc().lists_.map((v) => '리스트:' + v.name_), ...vc().messages_.map((m) => '신호:' + m.name), ...Object.values(vc().functions_).map((f) => '함수:' + funcName(f))]);
     const beforeNames = dataNames();
     const beforeVars = beforeNames.size;
+    const beforeDataIds = new Set([...vc().variables_.map((v) => v.id_), ...vc().lists_.map((v) => v.id_)]);
     let threads;
     if (python !== undefined && python !== null) {
       // Entry's own parser output is already in Entry's native format – load as-is.
@@ -833,6 +1039,20 @@
       }
       threads.forEach((t) => fixPyValues(t, ctx.warnings));
       ctx.count = countBlocks([].concat(...threads.map((t) => t || [])));
+      const masked = String(python).split('\n').map(maskLine).join('\n');
+      if (/\.find\s*\(/.test(masked)) ctx.warnings.push('s.find(x)는 엔트리에서 1부터 센 위치이고, 없으면 0입니다 (파이썬은 0부터, 없으면 -1). 비교하는 값을 확인하세요.');
+      // "" + a + b: only the first + becomes "합치기"; the next + is a number addition (a="1", b="2" -> 3)
+      const isEmptyText = (q) => q === '' || (q && typeof q === 'object' && (q.type === 'text' || q.type === 'number') && (q.params || [])[0] === '');
+      let emptyConcat = false;
+      (function walk(x) {
+        if (emptyConcat) return;
+        if (Array.isArray(x)) return x.forEach(walk);
+        if (!x || typeof x !== 'object') return;
+        if (x.type === 'calc_basic' && (x.params || []).includes('PLUS') && x.params.some((p) => p && p.type === 'combine_something' && (p.params || []).some(isEmptyText))) emptyConcat = true;
+        walk(x.params);
+        walk(x.statements);
+      })(threads);
+      if (emptyConcat) ctx.warnings.push('"" + a + b 처럼 쓰면 첫 +만 글자 합치기이고 다음 +는 계산 블록(더하기)이 됩니다. 두 값이 숫자처럼 보이면 숫자로 더해집니다(a="1", b="2" → 3). 이어 붙이려면 사이에 글자를 넣거나(a + "_" + b) blocks의 combine_something을 쓰세요.');
     } else {
       threads = M.normalizeThreads(blocks || [], ctx);
     }
@@ -848,10 +1068,24 @@
     afterNames.forEach((n) => {
       if (!beforeNames.has(n) && !ctx.created.includes(n)) ctx.created.push(n);
     });
-    if (afterNames.size !== beforeVars) {
+    // variables the script brought in (e.g. python self.x) start visible on the stage: hide them
+    const hidden = [];
+    [...vc().variables_, ...vc().lists_].forEach((v) => {
+      if (beforeDataIds.has(v.id_) || v.name_ === WM.varName) return;
+      try {
+        if (v.isVisible && v.isVisible()) {
+          v.setVisible(false);
+          v.updateView && v.updateView();
+          hidden.push(v.name_);
+        }
+      } catch (e) {}
+    });
+    if (afterNames.size !== beforeVars || hidden.length) {
       vc().updateList();
     }
-    return { object: obj.name, threads: threads.length, blocks: ctx.count, totalThreads: obj.script.getThreads().length, warnings: ctx.warnings, created: ctx.created };
+    const res = { object: obj.name, threads: threads.length, blocks: ctx.count, totalThreads: obj.script.getThreads().length, warnings: ctx.warnings, created: ctx.created };
+    if (hidden.length) res.hiddenNewVariables = { names: hidden, note: '스크립트 때문에 새로 생긴 변수를 무대에서 숨겼습니다. 보이게 하려면 entry_data set visible:true' };
+    return res;
   };
 
   M.refreshBoard = async function (obj) {
@@ -1013,6 +1247,11 @@
     const ws = M.ws();
     const mws = Entry.getMainWS();
     const sel = Entry.playground.object;
+    const V = vc();
+    // brief: scene → object names and counts only; the rest on request (include: variables, lists, messages, functions, watermark)
+    const inc = new Set((Array.isArray(opts.include) ? opts.include : opts.include ? String(opts.include).split(',') : []).map((s) => String(s).trim()));
+    const want = (k) => !opts.brief || inc.has(k) || inc.has('all');
+    const scList = opts.scene !== undefined && opts.scene !== null && opts.scene !== '' ? [M.findScene(opts.scene)] : scenes();
     const res = {
       projectName: ws && ws._getProjectName ? ws._getProjectName() : undefined,
       codingMode: mws && mws.getMode && mws.getMode() === Entry.Workspace.MODE_VIMBOARD ? 'python' : 'block',
@@ -1020,13 +1259,16 @@
       selectedObject: sel ? sel.name : null,
       currentScene: Entry.scene.selectedScene && Entry.scene.selectedScene.name,
       stage: { width: 480, height: 270, xRange: [-240, 240], yRange: [-135, 135] },
-      scenes: scenes().map((s) => ({ id: s.id, name: s.name, objects: Entry.container.getSceneObjects(s).map((o) => (opts.brief ? o.name : M.objectInfo(o, opts))) })),
-      variables: vc().variables_.map((v) => ({ name: v.name_, id: v.id_, type: v.type, scope: v.object_ ? 'local:' + ((M.findObject(v.object_, { optional: true }) || {}).name || v.object_) : 'global', value: v.getValue ? v.getValue() : v.value_, visible: v.isVisible ? v.isVisible() : v.visible_ })),
-      lists: vc().lists_.map((v) => ({ name: v.name_, id: v.id_, scope: v.object_ ? 'local:' + ((M.findObject(v.object_, { optional: true }) || {}).name || v.object_) : 'global', items: (v.array_ || []).map((x) => x.data).slice(0, 50), length: (v.array_ || []).length, visible: v.isVisible ? v.isVisible() : v.visible_ })),
-      messages: vc().messages_.map((m) => ({ name: m.name, id: m.id })),
-      functions: Object.values(vc().functions_).map((f) => M.functionInfo(f, opts.scripts === 'blocks')),
-      aiWatermark: M.watermarkInfo(),
+      scenes: scList.map((s) => (opts.brief ? { name: s.name, objects: Entry.container.getSceneObjects(s).map((o) => o.name) } : { id: s.id, name: s.name, objects: Entry.container.getSceneObjects(s).map((o) => M.objectInfo(o, opts)) })),
     };
+    if (opts.brief) res.counts = { scenes: scenes().length, objects: allObjects().length, variables: V.variables_.length, lists: V.lists_.length, messages: V.messages_.length, functions: Object.keys(V.functions_).length };
+    if (want('variables')) res.variables = V.variables_.map((v) => ({ name: v.name_, id: v.id_, type: v.type, scope: v.object_ ? 'local:' + ((M.findObject(v.object_, { optional: true }) || {}).name || v.object_) : 'global', value: v.getValue ? v.getValue() : v.value_, visible: v.isVisible ? v.isVisible() : v.visible_ }));
+    if (want('lists')) res.lists = V.lists_.map((v) => ({ name: v.name_, id: v.id_, scope: v.object_ ? 'local:' + ((M.findObject(v.object_, { optional: true }) || {}).name || v.object_) : 'global', items: (v.array_ || []).map((x) => x.data).slice(0, 50), length: (v.array_ || []).length, visible: v.isVisible ? v.isVisible() : v.visible_ }));
+    if (want('messages')) res.messages = V.messages_.map((m) => ({ name: m.name, id: m.id }));
+    if (want('functions')) res.functions = Object.values(V.functions_).map((f) => M.functionInfo(f, opts.scripts === 'blocks'));
+    const wm = M.watermarkInfo();
+    res.aiWatermark = want('watermark') ? wm : { marked: wm.marked };
+    if (opts.brief && !inc.size) res.more = "변수·리스트·신호·함수는 include로 요청하세요 (예: include=['variables','lists'])";
     if (sel && Entry.playground.object !== sel) {
       try {
         Entry.container.selectObject(sel.id);
@@ -1052,7 +1294,11 @@
       const pic = o.pictures.find((x) => x.id === p.picture || x.name === p.picture) || (typeof p.picture === 'number' ? o.pictures[p.picture] : null);
       if (!pic) fail(`모양 "${p.picture}"가 없습니다. 있는 모양: ${o.pictures.map((x) => x.name).join(', ')}`);
       o.selectPicture(pic.id);
-      Entry.playground.object === o && Entry.playground.selectPicture && Entry.playground.selectPicture(pic);
+      if (Entry.playground.object === o && o.scene === Entry.scene.selectedScene && Entry.playground.selectPicture) {
+        try {
+          Entry.playground.selectPicture(pic);
+        } catch (err) {}
+      }
     }
     if (p.x !== undefined) e.setX(Number(p.x));
     if (p.y !== undefined) e.setY(Number(p.y));
@@ -1108,15 +1354,78 @@
   M.updateObject = async function (ref, props) {
     await M.ensureStopped();
     const o = M.findObject(ref);
-    await M.applyObjectProps(o, props || {});
-    return M.objectInfo(o);
+    const p = props || {};
+    // picture / layer changes only work while the object's scene is shown
+    const restore = p.picture !== undefined || p.layer !== undefined ? await enterObject(o) : null;
+    try {
+      await M.applyObjectProps(o, p);
+      return M.objectInfo(o);
+    } finally {
+      if (restore) await restore();
+    }
   };
 
-  M.getScript = function (ref, format) {
+  // Whole script, or a part: thread (index or [from, to]), event (first block type / message name), search
+  // (text in the compact JSON or the python). Output larger than maxChars is split into pages (offset).
+  M.getScript = function (ref, format, opts) {
     const o = M.findObject(ref);
-    if (format === 'raw') return JSON.stringify(o.script.toJSON());
-    if (format === 'python') return M.threadsToPython(o);
-    return M.compactScript(o);
+    opts = opts || {};
+    const maxChars = opts.maxChars || 40000;
+    const hasThread = opts.thread !== undefined && opts.thread !== null;
+    const filtered = hasThread || opts.event || opts.search || opts.offset;
+    if (!filtered) {
+      const full = format === 'raw' ? JSON.stringify(o.script.toJSON()) : format === 'python' ? M.threadsToPython(o) : M.compactScript(o);
+      if ((typeof full === 'string' ? full : JSON.stringify(full)).length <= maxChars) return full;
+    }
+    const all = o.script.toJSON().filter((t) => !isCommentThread(t));
+    const ctx = { object: o };
+    const compactOf = (i) => all[i].map((b) => M.compactBlock(b, ctx));
+    // per-thread python without the global variable declarations Entry puts on top of every conversion
+    const pyOf = (i) => {
+      const t = String(M.threadsToPython(o, [all[i]]) || '');
+      const ls = t.split('\n');
+      let k = 0;
+      while (k < ls.length && /^[^\s#][^=]*=[^=]/.test(ls[k]) && !/^def\s/.test(ls[k])) k++;
+      while (k < ls.length && !ls[k].trim()) k++;
+      return k && k < ls.length ? ls.slice(k).join('\n') : t;
+    };
+    let idx = all.map((t, i) => i);
+    if (hasThread) {
+      const t = opts.thread;
+      if (Array.isArray(t) && t.length === 2) idx = idx.filter((i) => i >= Number(t[0]) && i <= Number(t[1]));
+      else idx = idx.filter((i) => i === Number(t));
+    }
+    if (opts.event) {
+      const ev = String(opts.event);
+      idx = idx.filter((i) => {
+        const h = all[i][0] && M.compactBlock(all[i][0], ctx);
+        return h && typeof h === 'object' && (h.type === ev || String(h.type).includes(ev) || (h.params || []).some((p) => String(p) === ev));
+      });
+    }
+    if (opts.search) {
+      const q = String(opts.search);
+      idx = idx.filter((i) => (format === 'python' ? pyOf(i) : JSON.stringify(compactOf(i))).includes(q));
+    }
+    const offset = Number(opts.offset) || 0;
+    const items = [];
+    let size = 0;
+    let next = null;
+    for (let k = offset; k < idx.length; k++) {
+      const i = idx[k];
+      const piece = format === 'python' ? pyOf(i) : format === 'raw' ? all[i] : compactOf(i);
+      const len = (typeof piece === 'string' ? piece : JSON.stringify(piece)).length;
+      if (items.length && size + len > maxChars) {
+        next = k;
+        break;
+      }
+      items.push(format === 'python' ? { thread: i, python: piece } : { thread: i, blocks: piece });
+      size += len;
+    }
+    const res = { object: o.name, format: format || 'blocks', totalThreads: all.length, matched: idx.length, shown: items.length, threads: items };
+    if (!filtered) res.note = `스크립트가 커서(${maxChars}자 초과) 나눠 보여 줍니다.`;
+    if (next !== null) res.nextOffset = next;
+    if (next !== null) res.more = `나머지는 같은 조건에 offset=${next}로 이어서 읽으세요. thread/event/search로 좁힐 수도 있습니다.`;
+    return res;
   };
 
   M.setLayer = function (o, layer) {
@@ -1198,62 +1507,92 @@
     return M.addObjectModel(model, props, scene);
   };
 
+  // Entry renumbers names that end in a digit ("proc2" → "proc1"). Give back the requested name when no
+  // other item of the object uses it; otherwise report the name Entry chose.
+  function keepNames(arr, wanted, renamed) {
+    wanted.forEach(([id, name]) => {
+      const it = arr.find((x) => x.id === id);
+      if (!it || it.name === name) return;
+      if (!arr.some((x) => x !== it && x.name === name)) it.name = name;
+      else renamed.push({ requested: name, name: it.name });
+    });
+  }
+
   M.addPictures = async function (object, { library, files }) {
     await M.ensureStopped();
     const o = M.findObject(object);
-    Entry.container.selectObject(o.id);
-    await sleep(50);
-    const prevPic = o.selectedPicture && o.selectedPicture.id;
-    const added = [];
-    if (library && library.length) {
-      const pics = await window.ipcInvoke('importPicturesFromResource', library);
-      pics.forEach((p) => {
-        p.id = hash();
-        Entry.playground.addPicture(p, true);
-        added.push(p.name);
-      });
-    }
-    if (files && files.length) {
-      const pics = await window.ipcInvoke('importPictures', files);
+    return withObject(o, '모양 추가', async () => {
+      const prevPic = o.selectedPicture && o.selectedPicture.id;
+      const added = [];
+      const wanted = [];
+      let pics = [];
+      if (library && library.length) pics = pics.concat(await window.ipcInvoke('importPicturesFromResource', library));
+      if (files && files.length) pics = pics.concat(await window.ipcInvoke('importPictures', files));
       pics.forEach((p) => {
         p.id = hash();
         if (p.fileurl) p.fileurl = p.fileurl.replace(/\\/g, '/');
-        Entry.playground.addPicture(p, true);
+        wanted.push([p.id, p.name]);
+        // isNew=false keeps our id (true makes Entry drop it and pick a new one)
+        Entry.playground.addPicture(p, false);
         added.push(p.name);
       });
-    }
-    await sleep(100);
-    if (prevPic && o.selectedPicture && o.selectedPicture.id !== prevPic) {
+      await sleep(100);
+      const renamed = [];
+      keepNames(o.pictures, wanted, renamed);
+      if (prevPic && o.selectedPicture && o.selectedPicture.id !== prevPic) {
+        try {
+          o.selectPicture(prevPic);
+        } catch (e) {}
+      }
       try {
-        o.selectPicture(prevPic);
         Entry.playground.injectObject(o);
       } catch (e) {}
-    }
-    return { object: o.name, added, pictures: o.pictures.map((p) => p.name), currentPicture: o.selectedPicture && o.selectedPicture.name };
+      const res = { object: o.name, added, pictures: o.pictures.map((p) => p.name), currentPicture: o.selectedPicture && o.selectedPicture.name };
+      if (renamed.length) res.renamed = renamed;
+      return res;
+    });
   };
 
   M.addSounds = async function (object, { library, files }) {
     await M.ensureStopped();
     const o = M.findObject(object);
-    Entry.container.selectObject(o.id);
-    await sleep(50);
-    const added = [];
-    let sounds = [];
-    if (library && library.length) sounds = sounds.concat(await window.ipcInvoke('importSoundsFromResource', library));
-    if (files && files.length) sounds = sounds.concat(await window.ipcInvoke('importSounds', files));
-    for (const s of sounds) {
-      s.id = hash();
-      if (s.fileurl) s.fileurl = s.fileurl.replace(/\\/g, '/');
+    return withObject(o, '소리 추가', async () => {
+      const added = [];
+      const wanted = [];
+      let sounds = [];
+      if (library && library.length) sounds = sounds.concat(await window.ipcInvoke('importSoundsFromResource', library));
+      if (files && files.length) sounds = sounds.concat(await window.ipcInvoke('importSounds', files));
+      for (const s of sounds) {
+        s.id = hash();
+        if (s.fileurl) s.fileurl = s.fileurl.replace(/\\/g, '/');
+        try {
+          // preload into createjs (same as the app's own sound popup)
+          const path = s.fileurl || Entry.defaultPath + '/uploads/' + s.filename + (s.ext || '.mp3');
+          createjs.Sound.registerSound(path, s.id, 1);
+        } catch (e) {}
+        wanted.push([s.id, s.name]);
+        Entry.playground.addSound(s, true);
+        added.push(s.name);
+      }
+      await sleep(100);
+      const renamed = [];
+      keepNames(o.sounds, wanted, renamed);
       try {
-        // preload into createjs (same as the app's own sound popup)
-        const path = s.fileurl || Entry.defaultPath + '/uploads/' + s.filename + (s.ext || '.mp3');
-        createjs.Sound.registerSound(path, s.id, 1);
+        Entry.playground.injectObject(o);
       } catch (e) {}
-      Entry.playground.addSound(s, true);
-      added.push(s.name);
+      const res = { object: o.name, added, sounds: o.sounds.map((p) => p.name) };
+      if (renamed.length) res.renamed = renamed;
+      return res;
+    });
+  };
+
+  // ids of this object's script blocks that point at a picture / sound id
+  const scriptMentions = (o, id) => {
+    try {
+      return JSON.stringify(o.script.toJSON()).split('"' + id + '"').length - 1;
+    } catch (e) {
+      return 0;
     }
-    await sleep(100);
-    return { object: o.name, added, sounds: o.sounds.map((p) => p.name) };
   };
 
   M.removeAsset = async function (object, kind, ref) {
@@ -1261,14 +1600,134 @@
     const o = M.findObject(object);
     const arr = kind === 'sound' ? o.sounds : o.pictures;
     const it = arr.find((x) => x.id === ref || x.name === ref);
-    if (!it) fail(`${kind === 'sound' ? '소리' : '모양'} "${ref}"가 없습니다.`);
-    if (kind === 'sound') o.removeSound(it.id);
-    else {
-      if (o.pictures.length <= 1) fail('마지막 모양은 삭제할 수 없습니다.');
-      o.removePicture(it.id);
+    if (!it) fail(`${kind === 'sound' ? '소리' : '모양'} "${ref}"가 없습니다. 있는 ${kind === 'sound' ? '소리' : '모양'}: ${arr.map((x) => x.name).join(', ')}`);
+    if (kind !== 'sound' && o.pictures.length <= 1) fail('마지막 모양은 삭제할 수 없습니다.');
+    const used = scriptMentions(o, it.id);
+    return withObject(o, (kind === 'sound' ? '소리' : '모양') + ' 삭제', async () => {
+      if (kind === 'sound') o.removeSound(it.id);
+      else o.removePicture(it.id);
+      try {
+        Entry.playground.injectObject(o);
+      } catch (e) {}
+      const res = { object: o.name, removed: it.name, pictures: o.pictures.map((p) => p.name), sounds: o.sounds.map((s) => s.name) };
+      if (used) res.warning = `이 ${kind === 'sound' ? '소리를' : '모양을'} 가리키던 블록 ${used}곳이 이제 아무것도 가리키지 않습니다. 파일만 바꾸려면 replace_${kind}를 쓰세요 (ID 유지). check_refs로 확인할 수 있습니다.`;
+      return res;
+    });
+  };
+
+  // Swap the file of existing pictures / sounds while keeping id and name, so blocks keep pointing at them.
+  M.replaceAssets = async function (object, kind, items) {
+    await M.ensureStopped();
+    const o = M.findObject(object);
+    const isSound = kind === 'sound';
+    const label = isSound ? '소리' : '모양';
+    const arr = isSound ? o.sounds : o.pictures;
+    if (!Array.isArray(items) || !items.length) fail('바꿀 항목(name + file)이 없습니다.');
+    const targets = items.map((it) => {
+      const t = arr.find((x) => x.id === it.ref) || arr.find((x) => x.name === it.ref);
+      if (!t) fail(`${label} "${it.ref}"가 "${o.name}"에 없습니다. 있는 ${label}: ${arr.map((x) => x.name).join(', ')}`);
+      return t;
+    });
+    return withObject(o, label + ' 교체', async () => {
+      const got = await window.ipcInvoke(isSound ? 'importSounds' : 'importPictures', items.map((it) => it.file));
+      if (!got || got.length !== items.length) fail(`파일을 가져오지 못했습니다 (${(got || []).length}/${items.length}).`);
+      const replaced = [];
+      got.forEach((n, i) => {
+        const t = targets[i];
+        const url = String(n.fileurl || '').replace(/\\/g, '/');
+        if (isSound) {
+          t.filename = n.filename;
+          t.ext = n.ext;
+          t.fileurl = url;
+          if (n.path !== undefined) t.path = n.path;
+          t.duration = n.duration;
+          // load the new file under the same id (as Entry does when a sound is added)
+          try {
+            if (t.duration) Entry.initSound(t);
+            else createjs.Sound.registerSound(url || n.path, t.id, 1);
+          } catch (e) {}
+          replaced.push({ name: t.name, id: t.id, duration: t.duration });
+        } else {
+          t.filename = n.filename;
+          t.fileurl = url;
+          ['extension', 'imageType', 'dimension'].forEach((k) => {
+            if (n[k] !== undefined) t[k] = n[k];
+          });
+          delete t.thumbUrl;
+          [o.entity].concat(o.clonedEntities || []).forEach((e) => {
+            if (e && e.picture && e.picture.id === t.id) e.setImage(t);
+          });
+          replaced.push({ name: t.name, id: t.id, size: t.dimension ? [t.dimension.width, t.dimension.height] : undefined });
+        }
+      });
+      try {
+        o.updateThumbnailView && o.updateThumbnailView();
+        Entry.playground.injectObject(o);
+      } catch (e) {}
+      Entry.requestUpdate = true;
+      Entry.stage.update && Entry.stage.update();
+      return { object: o.name, kind, replaced, note: 'ID와 이름을 그대로 두고 파일만 바꿨습니다. 이 ' + (isSound ? '소리를' : '모양을') + ' 가리키는 블록은 그대로 동작합니다.' };
+    });
+  };
+
+  // Blocks whose dropdown points at something that does not exist (deleted picture / sound / variable / list /
+  // message / scene / object, or a removed function), and variables used outside their own object.
+  const REF_MENUS = { pictures: 'picture', sounds: 'sound', messages: 'message', scenes: 'scene', variables: 'variable', variablesWithSystem: 'variable', variablesWithoutSystem: 'variable', lists: 'list', sprites: 'object', spritesWithMouse: 'object', spritesWithSelf: 'object', collision: 'object', clone: 'object', allSprites: 'object', textBoxWithSelf: 'object' };
+  M.checkRefs = function (object) {
+    const V = vc();
+    const objs = object ? [M.findObject(object)] : allObjects();
+    const ids = { message: new Set(V.messages_.map((m) => m.id)), scene: new Set(scenes().map((s) => s.id)), object: new Set(allObjects().map((o) => o.id)) };
+    const vars = new Map(V.variables_.map((v) => [v.id_, v]));
+    const lists = new Map(V.lists_.map((v) => [v.id_, v]));
+    const problems = [];
+    let checked = 0;
+    const walk = (x, where, o) => {
+      if (Array.isArray(x)) return x.forEach((y) => walk(y, where, o));
+      if (!x || typeof x !== 'object' || typeof x.type !== 'string' || x.type === 'comment') return;
+      const schema = Entry.block[x.type];
+      if (/^func_/.test(x.type) && !V.functions_[x.type.slice(5)]) problems.push({ where, block: x.type, problem: '지워진 함수를 부릅니다' });
+      ((schema && schema.params) || []).forEach((ps, i) => {
+        if (!ps || ps.type !== 'DropdownDynamic') return;
+        const kind = REF_MENUS[typeof ps.menuName === 'string' ? ps.menuName : ''];
+        if (!kind) return;
+        if ((kind === 'picture' || kind === 'sound') && !o) return; // inside a function: depends on the caller
+        checked++;
+        const v = (x.params || [])[i];
+        const sv = v === null || v === undefined ? '' : String(v);
+        let problem = null;
+        if (!sv) problem = '비어 있음';
+        else if (kind === 'picture') problem = o.pictures.some((p) => p.id === sv) ? null : '없는 모양';
+        else if (kind === 'sound') problem = o.sounds.some((p) => p.id === sv) ? null : '없는 소리';
+        else if (kind === 'variable' || kind === 'list') {
+          const d = (kind === 'variable' ? vars : lists).get(sv);
+          if (!d) problem = kind === 'variable' ? '없는 변수' : '없는 리스트';
+          else if (d.object_ && o && d.object_ !== o.id) problem = `다른 오브젝트("${(M.findObject(d.object_, { optional: true }) || {}).name}")의 지역 ${kind === 'variable' ? '변수' : '리스트'}`;
+        } else if (kind === 'object') problem = DYN_SPECIAL.has(sv) || ids.object.has(sv) ? null : '없는 오브젝트';
+        else problem = ids[kind].has(sv) ? null : kind === 'message' ? '없는 신호' : '없는 장면';
+        if (problem) problems.push({ where, block: x.type, value: sv || null, problem });
+      });
+      (x.params || []).forEach((p) => {
+        if (p && typeof p === 'object') walk(p, where, o);
+      });
+      (x.statements || []).forEach((s) => walk(s, where, o));
+    };
+    objs.forEach((o) => {
+      let json = [];
+      try {
+        json = o.script.toJSON();
+      } catch (e) {}
+      json.filter((t) => !isCommentThread(t)).forEach((t, k) => walk(t, `${o.name} / 스레드 ${k}`, o));
+    });
+    if (!object) {
+      Object.values(V.functions_).forEach((f) => {
+        let json = [];
+        try {
+          json = f.content.toJSON();
+        } catch (e) {}
+        walk(json, '함수 ' + funcName(f), null);
+      });
     }
-    Entry.playground.object === o && Entry.playground.injectObject(o);
-    return { object: o.name, pictures: o.pictures.map((p) => p.name), sounds: o.sounds.map((s) => s.name) };
+    return { ok: problems.length === 0, checkedRefs: checked, problems: problems.slice(0, 200), totalProblems: problems.length };
   };
 
   M.renameAsset = function (object, kind, ref, newName) {
@@ -1376,7 +1835,74 @@
     return { answered: submit !== false, waiting: f._isHidden === false };
   };
 
-  M.dataOp = async function ({ action, kind, name, newName, value, items, scope, visible, x, y, width, height, isCloud, isRealTime }) {
+  // ---------------------------------------------------------------- saved values guard
+  // M._base = variable / list values as the work should be saved: taken when a project is opened / created /
+  // saved, and updated by entry_data. Values that differ at save time were most likely left over from tests.
+  function valueSnapshot() {
+    const s = { vars: {}, lists: {} };
+    vc().variables_.forEach((v) => {
+      if (v.name_ !== WM.varName) s.vars[v.id_] = v.getValue ? v.getValue() : v.value_;
+    });
+    vc().lists_.forEach((l) => (s.lists[l.id_] = (l.array_ || []).map((d) => d.data)));
+    return s;
+  }
+  const dataLabel = (v) => (v.object_ ? `${(M.findObject(v.object_, { optional: true }) || {}).name}.${v.name_}` : v.name_);
+  const short = (a) => (Array.isArray(a) && a.length > 8 ? `[${a.length}개] ` + JSON.stringify(a.slice(0, 5)).slice(0, 120) + '…' : a);
+  function diffValues(base) {
+    if (!base) return [];
+    const out = [];
+    vc().variables_.forEach((v) => {
+      if (!Object.prototype.hasOwnProperty.call(base.vars, v.id_)) return;
+      const cur = v.getValue ? v.getValue() : v.value_;
+      if (String(cur) !== String(base.vars[v.id_])) out.push({ id: v.id_, kind: 'variable', name: dataLabel(v), now: cur, before: base.vars[v.id_] });
+    });
+    vc().lists_.forEach((l) => {
+      if (!Object.prototype.hasOwnProperty.call(base.lists, l.id_)) return;
+      const cur = (l.array_ || []).map((d) => d.data);
+      if (JSON.stringify(cur.map(String)) !== JSON.stringify(base.lists[l.id_].map(String))) out.push({ id: l.id_, kind: 'list', name: dataLabel(l), now: short(cur), before: short(base.lists[l.id_]) });
+    });
+    return out;
+  }
+  function applyValues(base, diffs) {
+    diffs.forEach((d) => {
+      if (d.kind === 'variable') {
+        const v = vc().variables_.find((x) => x.id_ === d.id);
+        if (!v) return;
+        if (v.isRealTime_ || v.isCloud_) v.value_ = base.vars[d.id];
+        else v.setValue(base.vars[d.id]);
+        v.updateView && v.updateView();
+      } else {
+        const l = vc().lists_.find((x) => x.id_ === d.id);
+        if (!l) return;
+        l.array_ = base.lists[d.id].map((x) => ({ data: x }));
+        l.updateView && l.updateView();
+      }
+    });
+    Entry.requestUpdate = true;
+  }
+  const publicDiff = (diffs) => diffs.map((d) => ({ name: d.name, kind: d.kind, now: d.now, saved: d.before }));
+  M.resetBaseline = function () {
+    M._base = valueSnapshot();
+    M._runSnap = null;
+  };
+  function baselineSet(v, isList) {
+    if (!M._base || !v) return;
+    if (isList) M._base.lists[v.id_] = (v.array_ || []).map((d) => d.data);
+    else M._base.vars[v.id_] = v.getValue ? v.getValue() : v.value_;
+  }
+
+  // entry_data changes are deliberate: they move the saved-value baseline too
+  M.dataOp = async function (args) {
+    const r = await dataOpInner(args);
+    try {
+      if ((args.kind === 'variable' || args.kind === 'list' || args.kind === 'slide') && (args.action === 'add' || args.action === 'set')) {
+        const isList = args.kind === 'list';
+        baselineSet(findVariable(r && r.id ? r.id : args.name, isList ? 'list' : 'variable'), isList);
+      }
+    } catch (e) {}
+    return r;
+  };
+  async function dataOpInner({ action, kind, name, newName, value, items, scope, visible, x, y, width, height, isCloud, isRealTime }) {
     await M.ensureStopped();
     const V = vc();
     if (kind === 'message') {
@@ -1460,7 +1986,7 @@
       v.updateView && v.updateView();
       Entry.requestUpdate = true;
       Entry.stage.update();
-      return { name: v.name_, x: v.getX(), y: -v.getY(), value: isList ? (v.array_ || []).map((d) => d.data) : v.getValue(), visible: v.isVisible() };
+      return { name: v.name_, id: v.id_, x: v.getX(), y: -v.getY(), value: isList ? (v.array_ || []).map((d) => d.data) : v.getValue(), visible: v.isVisible() };
     }
     if (action === 'rename') {
       if (isList) V.changeListName(v, String(newName));
@@ -1564,25 +2090,41 @@
   };
 
   // ---------------------------------------------------------------- runtime
+  // opts.variables / lists / objects: arrays of names to include. When any of them is given, the other
+  // sections are left out (only the asked values come back).
   M.runtimeState = function (opts) {
     opts = opts || {};
+    const anyFilter = ['variables', 'lists', 'objects'].some((k) => Array.isArray(opts[k]));
+    const want = (k) => !anyFilter || Array.isArray(opts[k]);
+    const match = (k, key, name) => !Array.isArray(opts[k]) || opts[k].some((n) => String(n) === key || String(n) === name);
     const st = {
       engine: Entry.engine.state,
       scene: Entry.scene.selectedScene && Entry.scene.selectedScene.name,
       timer: Entry.engine.projectTimer ? Entry.engine.projectTimer.getValue && Entry.engine.projectTimer.getValue() : undefined,
-      variables: {},
-      lists: {},
-      objects: [],
     };
-    vc().variables_.forEach((v) => {
-      const key = v.object_ ? `${(M.findObject(v.object_, { optional: true }) || {}).name}.${v.name_}` : v.name_;
-      st.variables[key] = v.getValue();
-    });
-    vc().lists_.forEach((v) => {
-      const key = v.object_ ? `${(M.findObject(v.object_, { optional: true }) || {}).name}.${v.name_}` : v.name_;
-      st.lists[key] = (v.array_ || []).map((d) => d.data).slice(0, 100);
-    });
-    Entry.container.getCurrentObjects().forEach((o) => {
+    if (want('variables')) {
+      st.variables = {};
+      vc().variables_.forEach((v) => {
+        const key = v.object_ ? `${(M.findObject(v.object_, { optional: true }) || {}).name}.${v.name_}` : v.name_;
+        if (match('variables', key, v.name_)) st.variables[key] = v.getValue();
+      });
+    }
+    if (want('lists')) {
+      st.lists = {};
+      vc().lists_.forEach((v) => {
+        const key = v.object_ ? `${(M.findObject(v.object_, { optional: true }) || {}).name}.${v.name_}` : v.name_;
+        if (match('lists', key, v.name_)) st.lists[key] = (v.array_ || []).map((d) => d.data).slice(0, Array.isArray(opts.lists) ? 1000 : 100);
+      });
+    }
+    if (want('objects')) st.objects = [];
+    if (anyFilter) {
+      const asked = [].concat(opts.variables || [], opts.lists || []).map(String);
+      const found = new Set([].concat(Object.keys(st.variables || {}), Object.keys(st.lists || {})).flatMap((k) => [k, k.split('.').pop()]));
+      const missing = asked.filter((n) => !found.has(n));
+      if (missing.length) st.notFound = missing;
+    }
+    (want('objects') ? Entry.container.getCurrentObjects() : []).forEach((o) => {
+      if (!match('objects', o.name, o.name)) return;
       const e = o.entity;
       const clones = o.clonedEntities ? o.clonedEntities.length : 0;
       const r = { name: o.name, x: round(e.getX()), y: round(e.getY()), size: round(e.getSize()), direction: round(e.getDirection()), rotation: round(e.getRotation()), visible: e.getVisible(), clones };
@@ -1601,15 +2143,43 @@
     return st;
   };
 
-  M.run = async function () {
-    if (Entry.engine.isState('run')) return { engine: 'run', note: 'already running' };
+  // Entry runs from the scene selected in the editor. Start from the first scene unless told otherwise
+  // (scene: name / index, or 'current'), and remember the values so a stop can put them back.
+  M.run = async function (opts) {
+    opts = opts || {};
+    if (Entry.engine.state === 'run') return { engine: 'run', note: 'already running' };
+    if (Entry.engine.state === 'stopping') await M.ensureStopped();
+    if (Entry.engine.state === 'stop') {
+      if (opts.scene !== 'current') {
+        const sc = opts.scene !== undefined && opts.scene !== null && opts.scene !== '' ? M.findScene(opts.scene) : scenes()[0];
+        if (sc && Entry.scene.selectedScene !== sc) {
+          Entry.scene.selectScene(sc);
+          await sleep(150);
+        }
+      }
+      if (!M._base) M._base = valueSnapshot();
+      M._runSnap = valueSnapshot();
+    }
     Entry.engine.toggleRun();
     await sleep(100);
-    return { engine: Entry.engine.state };
+    return { engine: Entry.engine.state, scene: Entry.scene.selectedScene && Entry.scene.selectedScene.name };
   };
   M.stop = async function () {
+    M._lastRestored = null;
     await M.ensureStopped();
-    return { engine: Entry.engine.state };
+    const res = { engine: Entry.engine.state };
+    if (M._lastRestored && M._lastRestored.length) res.restoredValues = M._lastRestored;
+    return res;
+  };
+  // called whenever a stop finished: Entry restores values itself at the end of stopping; make sure it did
+  M.afterStop = function () {
+    if (!M._runSnap) return;
+    const left = diffValues(M._runSnap);
+    if (left.length) {
+      applyValues(M._runSnap, left);
+      M._lastRestored = left.map((d) => d.name);
+    }
+    M._runSnap = null;
   };
 
   // Force-render the stage and read the canvas pixels directly.
@@ -1656,6 +2226,7 @@
       allObjects().slice().forEach((o) => Entry.container.removeObject(o, true));
     }
     if (name) M.setProjectName(name);
+    M.resetBaseline();
     return M.summary({ brief: true });
   };
   M.setProjectName = function (name) {
@@ -1673,6 +2244,7 @@
     if (typeof project === 'string') project = JSON.parse(project);
     await ws.loadProject(project);
     await sleep(800);
+    M.resetBaseline();
     return M.summary({ brief: true });
   };
   M.openEnt = async function (path) {
@@ -1681,7 +2253,60 @@
     project.savedPath = path;
     return M.loadProjectJson(project);
   };
-  M.saveEnt = async function (path, name) {
+  // Files of Entry's temp folder the open project uses (by file stem), the temp folder itself, and counts
+  // to compare with the saved file.
+  M.projectFiles = function () {
+    let tempRoot = null;
+    const keep = new Set();
+    const add = (u) => {
+      if (typeof u !== 'string' || !u) return;
+      const s = u.replace(/\\/g, '/');
+      const i = s.lastIndexOf('/temp/');
+      if (i >= 0 && !tempRoot && /^([a-zA-Z]:)?\//.test(s)) tempRoot = s.slice(0, i + 5);
+      const base = s.split('/').pop().replace(/\.[^.]*$/, '');
+      if (base) keep.add(base);
+    };
+    let pictures = 0;
+    let sounds = 0;
+    allObjects().forEach((o) => {
+      (o.pictures || []).forEach((p) => {
+        pictures++;
+        add(p.fileurl);
+        add(p.thumbUrl);
+        if (p.filename) keep.add(String(p.filename).replace(/\.[^.]*$/, ''));
+      });
+      (o.sounds || []).forEach((s) => {
+        sounds++;
+        add(s.fileurl);
+        add(s.path);
+        if (s.filename) keep.add(String(s.filename).replace(/\.[^.]*$/, ''));
+      });
+    });
+    return { tempRoot, keep: [...keep], counts: M.saveCounts(pictures, sounds) };
+  };
+  M.soundList = function (object) {
+    const objs = object ? [M.findObject(object)] : allObjects();
+    const sounds = [];
+    objs.forEach((o) => (o.sounds || []).forEach((s) => sounds.push({ object: o.id, objectName: o.name, id: s.id, name: s.name, ext: s.ext, fileurl: s.fileurl, path: s.path, filename: s.filename })));
+    return { tempRoot: M.projectFiles().tempRoot, sounds };
+  };
+  M.saveCounts = function (pictures, sounds) {
+    const V = vc();
+    if (pictures === undefined) {
+      pictures = 0;
+      sounds = 0;
+      allObjects().forEach((o) => {
+        pictures += (o.pictures || []).length;
+        sounds += (o.sounds || []).length;
+      });
+    }
+    return { scenes: scenes().length, objects: allObjects().length, pictures, sounds, variables: V.variables_.length, lists: V.lists_.map((l) => l.name_), messages: V.messages_.length, functions: Object.keys(V.functions_).length };
+  };
+
+  // opts.firstScene (default true): save with the first scene selected, so the work opens there.
+  // opts.restoreValues: put variables / lists back to their values from open time (+ entry_data edits) first.
+  M.saveEnt = async function (path, name, opts) {
+    opts = opts || {};
     await M.ensureStopped();
     if (name) M.setProjectName(name);
     const ws = M.ws();
@@ -1689,16 +2314,60 @@
       Entry.stage.handle && Entry.stage.handle.setVisible(false);
       Entry.stage.update();
     } catch (e) {}
+    // values that changed since the work was opened (most likely left over from tests)
+    if (!M._base) M._base = valueSnapshot();
+    const changed = diffValues(M._base);
+    let restored = null;
+    if (changed.length && opts.restoreValues) {
+      applyValues(M._base, changed);
+      restored = changed.map((d) => d.name);
+    }
+    const prevScene = Entry.scene.selectedScene;
+    const prevObj = Entry.playground.object;
+    const first = scenes()[0];
+    let switched = false;
+    if (opts.firstScene !== false && first && prevScene !== first) {
+      Entry.scene.selectScene(first);
+      switched = true;
+      await sleep(150);
+    }
     M.ensureWatermarkVar();
     M.removeMemos();
-    const p = Entry.exportProject();
-    p.name = ws._getProjectName();
-    await window.ipcInvoke('saveProject', p, path);
+    let p;
+    let counts;
+    try {
+      counts = M.saveCounts();
+      p = Entry.exportProject();
+      p.name = ws._getProjectName();
+      await window.ipcInvoke('saveProject', p, path);
+    } finally {
+      if (switched) {
+        try {
+          Entry.scene.selectScene(prevScene);
+          await sleep(80);
+          if (prevObj && prevObj.scene === prevScene) Entry.container.selectObject(prevObj.id);
+        } catch (e) {}
+      }
+    }
     try {
       ws.projectSavedPath = path;
       Entry.stateManager && Entry.stateManager.addStamp();
     } catch (e) {}
-    return { saved: path, name: p.name };
+    // variables created since open join the baseline with their saved value
+    const now = valueSnapshot();
+    Object.keys(now.vars).forEach((k) => {
+      if (!Object.prototype.hasOwnProperty.call(M._base.vars, k)) M._base.vars[k] = now.vars[k];
+    });
+    Object.keys(now.lists).forEach((k) => {
+      if (!Object.prototype.hasOwnProperty.call(M._base.lists, k)) M._base.lists[k] = now.lists[k];
+    });
+    const res = { saved: path, name: p.name, openScene: opts.firstScene !== false && first ? first.name : prevScene && prevScene.name, counts };
+    if (restored) res.restoredValues = restored;
+    else if (changed.length) {
+      res.valuesChanged = publicDiff(changed).slice(0, 30);
+      res.valuesNote = `작품을 연 뒤(또는 entry_data로 정한 뒤) 값이 바뀐 변수/리스트 ${changed.length}개가 바뀐 값 그대로 저장됐습니다. 테스트하다 남은 값이면 restore_values:true로 다시 저장하세요. 일부러 바꾼 값이면 entry_data set으로 정해 두면 다음부터 경고하지 않습니다.`;
+    }
+    return res;
   };
   // Entry's block→Python converter bug: user-function calls can come out without the function's "def" and with
   // arguments renamed to "param1"… Switching back to blocks then fails and Entry empties that object's code.
