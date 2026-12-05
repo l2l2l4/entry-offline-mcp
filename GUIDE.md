@@ -117,7 +117,7 @@ def when_make_clone():                # 복제본 생성 시
 - 재귀 함수(자기 자신 호출)·뒤에 정의된 함수 호출 OK (MCP가 함수를 먼저 만들어 둠). 블록으로 만든 함수(`entry_define_function`)도 파이썬에서 이름으로 호출할 수 있다(먼저 정의해 둘 것).
 - **오브젝트 전용 변수(복제본마다 따로 갖는 값)는 `self.이름`** 으로 쓴다. 먼저 `entry_data {kind:"variable", action:"add", name, scope:"오브젝트이름"}`로 만들고, 코드에서는 반드시 `self.이름`. 그냥 `이름`으로 쓰면 모든 복제본이 공유하는 전역 변수가 새로 생긴다.
   예: 원본이 `self.번호 = k` 후 `Entry.make_clone_of("self")` → 복제본은 그 값을 복사해 가짐 → `def when_make_clone():` 안에서 `self.번호`로 자기 번호 사용. 자기 위치는 `Entry.value_of_object("self", "x")`.
-- 변환이 실패하면 아무것도 바뀌지 않고(새로 만든 변수/함수도 되돌림), 오류 메시지에 **사용자 코드 기준 줄 번호**와 해당 줄이 나온다.
+- 변환이 실패하면 아무것도 바뀌지 않고(새로 만든 변수/함수도 되돌림), 오류 메시지에 **사용자 코드 기준 줄 번호**와 해당 줄이 나온다. 없는 명령(`Entry.say` 등)이면 비슷한 명령을, 정의 안 한 함수를 부르면 그 사실을 함께 알려 준다.
 - 모르는 명령은 `entry_block_reference {query:"키워드"}`로 찾으면 python 문법이 함께 나온다. python 문법이 비어 있는 블록은 파이썬으로 쓸 수 없다.
 - 스크립트 때문에 새로 생긴 변수(`self.이름` 포함)는 무대에 보이지 않게 숨기고 결과의 `hiddenNewVariables`로 알려 준다.
 
@@ -174,6 +174,7 @@ def when_make_clone():                # 복제본 생성 시
 - 값 반환: `"kind":"value","return_value":{...}` / 지역변수: `"local_variables":["i"]` + `{"type":"local_set","name":"i","value":0}`, `{"type":"local_get","name":"i"}`.
 - 함수 이름 뒤에 `{label}`을 넣은 함수나 값 반환/지역변수 함수가 있으면 파이썬 모드 전환이 거부된다(엔트리 제약). 작품 자체는 블록 모드에서 정상 동작한다.
 - 함수 안의 동작(이동·붓 등)은 **그 함수를 호출한 오브젝트**에 적용된다.
+- 같은 이름으로 다시 정의하면 id가 유지되고, 그 함수를 부르던 블록도 그대로 남는다(결과의 `keptCalls`). 본문이 잘못돼 실패하면 원래 함수가 그대로 남는다.
 
 ## 6. 그리기 (붓 / 채우기)
 - 붓: `set_xy`로 이동 → `start_drawing()` → 이동하면 선이 그려짐 → `stop_drawing()`. 선 끝은 각진 모양이라 굵은 짧은 선 = 사각형.
@@ -219,8 +220,13 @@ def when_make_clone():                # 복제본 생성 시
 
 ## 8. 실행 검증 요령
 - `entry_run {action:"start", wait_ms}` → 스크린샷 + 변수/오브젝트 상태 + 에러 로그. 항상 실제로 돌려보고 확인할 것.
-- `entry_input`: `{"type":"key","key":"right","duration_ms":500}`(누르고 있기), `{"type":"click","x":0,"y":0}`(무대 좌표), `{"type":"text","text":"답"}`(묻고 기다리기 대답), `{"type":"wait","ms":300}`.
+- **시간 대신 조건을 기다린다**: `entry_run {action:"start", until:{variable:"단계", value:3}, timeout_ms:20000}`. 이미 실행 중이면 `action:"wait"`. 조건은 변수(`op`: == != > >= < <= contains), 리스트 길이·포함, 오브젝트 속성(`{object, prop:"x"|"y"|"visible"|"picture"|"saying"|"clones"...}`), `{scene}`, `{engine:"stop"}`, `{answer_waiting:true}`, `{sound_played:"이름"}`. 배열은 모두 만족(`until_any:true`면 하나라도). 결과의 `until.met`·`ms`·`values`를 본다. 엔트리 안에서 약 10ms마다 확인하므로 긴 테스트도 끊기지 않는다(최대 10분).
+- `entry_input`: `{"type":"key","key":"right","duration_ms":500}`(누르고 있기), `{"type":"click","x":0,"y":0}`(무대 좌표), `{"type":"text","text":"답"}`(묻고 기다리기 대답), `{"type":"wait","ms":300}`, `{"type":"wait_until","until":{...}}`, `{"type":"signal","name":"신호"}`(신호 직접 보내기), `{"type":"object_click","object":"버튼"}`(좌표와 상관없이 그 오브젝트 클릭).
+- `entry_input` 결과의 `received`에 입력마다 실제로 시작된 스크립트(`오브젝트: 이벤트`)가 나온다. 비어 있으면 그 입력을 받는 코드가 없는 것이다(키 이름이 다르거나 실행 중이 아님). 클릭이 앞 레이어의 다른 오브젝트에 갔는지도 여기서 보인다. '키가 눌러져 있는가' 같은 판단 블록은 이벤트가 아니라서 나오지 않는다.
+- 엔트리는 편집기의 글 입력칸에 포커스가 있으면 '키를 눌렀을 때'를 무시한다('키가 눌러져 있는가'는 동작). `entry_input`이 시작 전에 포커스를 풀어 준다(`focusReleased`).
 - 상태의 `clones`(복제본 수), `saying`(말풍선), `picture`, `visible`, 변수·리스트 값으로 로직 검증.
+- **움직임·깜박임·전환은 프레임 시트로**: 실행 중에 `entry_screenshot {frames:8, interval_ms:100}` → 여러 장을 한 PNG에 모아(칸마다 번호와 ms) `screenshots\`에 저장하고 이미지로 돌려준다. 한 프레임 단위는 `interval_ms:16`.
+- **소리가 실제로 났는지**: `entry_runtime_state {sounds:true}`(또는 `entry_run`의 `sounds:true`) → 이번 실행에서 재생한 소리(시작부터 ms, 성공 `ok`), 모든 소리 멈춤(`stopAll`), 로드 안 된 소리(`notLoaded`). 같은 소리를 끝나기 전에 다시 틀면 `ok:false`로 나온다(§8-1).
 - 무대 스크린샷은 캡처 직전에 무대를 강제로 다시 그려서 찍으므로, 엔트리 창이 가려져 있거나 최소화돼 있어도 현재 상태가 찍힌다. 그래도 로직은 `entry_runtime_state` 값으로 함께 확인하는 것이 정확하다.
 - 코드 수정/오브젝트 변경 도구는 실행 중이면 자동으로 정지 후 적용한다.
 - `entry_run start`는 편집기에서 어느 장면을 보고 있든 **첫 장면부터** 실행한다(실제 작품을 켠 것과 같음). 특정 장면부터 보려면 `scene:"장면 이름"`, 지금 장면 그대로는 `scene:"current"`.
@@ -238,6 +244,7 @@ def when_make_clone():                # 복제본 생성 시
 | '다시 시작하기'가 조건 블록 안에 있어도 그 뒤 블록이 계속 실행될 수 있다. | 다시 시작한 뒤에 실행되면 안 되는 블록은 `stop_code`로 끊는다. |
 | 밝기·색깔 효과를 준 오브젝트는 모양을 바꿀 때마다 깜박인다. | 모양이 바뀌는 오브젝트에는 효과를 쓰지 않고, 준비 코드에서 `clear_effect()`. |
 | 같은 프레임에 모양을 두 번 바꾸면 앞의 것이 남을 수 있다. | 모양 바꾸기 사이에 한 프레임을 둔다. |
+| 같은 소리는 동시에 하나만 재생된다. 끝나기 전에 다시 틀면 그 재생은 실패한다. | 같은 파일을 두 소리(A/B)로 넣어 번갈아 튼다. `entry_runtime_state {sounds:true}`의 `ok:false`로 확인. |
 | 복제본은 원본 뒤에 그려진다. | 앞에 보여야 하면 복제본에서 `send_layer_to("front")`. |
 | 화면을 덮는 페이드가 대사 상자보다 앞 레이어면, 덮인 동안 나온 대사는 안 보인다. | 덮개·대사 상자 레이어 순서를 정해 두고, 대사는 페이드를 연 뒤에. |
 | 1픽셀 선은 그림을 줄일 때 사라진다. | 선은 2픽셀 이상. 크게 줄일 그림은 그 크기에 맞춘 그림을 따로 만든다. |
@@ -269,6 +276,8 @@ def when_make_clone():                # 복제본 생성 시
 - `entry_set_coding_mode {mode:"python"}`은 이런 작품이면 전환을 거부한다. 함수가 있는 작품은 블록 모드를 유지하고, 코드는 `entry_set_script {python}`으로 넣을 것(이 경로는 안전함).
 
 ## 10. 기타 도구
+- `entry_find_usage {name, kind?}`: 변수·리스트·신호·함수·모양·소리·오브젝트·장면을 쓰는 곳(오브젝트·스레드 번호, 함수 이름). 지우거나 이름을 바꾸거나 교체하기 전에 확인.
+- `entry_set_script`는 바꾸기 전 코드를 `backup\scripts\`에 자동 백업한다(작품·오브젝트마다 최근 20개, 결과의 `backup`). 잘못 덮어썼으면 `{object, restore:"last"}`로 되돌리고, 더 이전 것은 `restore:"list"`로 목록을 보고 파일 이름을 준다.
 - `entry_status`: 기본은 장면별 오브젝트 이름과 개수만. 변수·리스트·신호·함수는 `include:["variables","lists"]`처럼 필요한 것만(`"all"` = 전부), `scene`으로 한 장면만.
 - `entry_get_project {scripts:"python"|"blocks"}`: 전체 구조 + 코드 / `entry_get_script`: 오브젝트 코드 읽기. 긴 코드는 `thread`(번호 또는 `[시작, 끝]`), `event`(블록 타입 또는 신호 이름), `search`(글자)로 일부만 읽고, 잘리면 결과의 `nextOffset`을 `offset`으로 주어 이어 읽는다(`max_chars` 기본 40000).
 - `entry_set_coding_mode`: 엔트리 화면을 블록/파이썬 편집 화면으로 전환(표시만 바뀜)

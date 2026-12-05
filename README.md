@@ -129,8 +129,8 @@ Codex는 `config.toml`에 `command = 'node'`, `args = ['<받은 폴더>\src\inde
 | 시작/상태 | `entry_guide`, `entry_launch`, `entry_status`, `entry_logs` |
 | 작품 | `entry_project`(새로/열기/저장(검증·안 쓰는 파일 정리)/이름/JSON), `entry_get_project`, `entry_scene` |
 | 오브젝트 | `entry_search_assets`, `entry_preview_assets`, `entry_add_object`, `entry_update_object`, `entry_object_op`, `entry_object_assets`(모양·소리 추가·삭제·제자리 교체, wav→mp3, 끊긴 참조 검사) |
-| 코드 | `entry_set_script`(파이썬/블록), `entry_get_script`, `entry_define_function`, `entry_data`, `entry_block_reference`, `entry_set_coding_mode` |
-| 실행/검증 | `entry_run`, `entry_input`(키·마우스·대답), `entry_screenshot`, `entry_runtime_state` |
+| 코드 | `entry_set_script`(파이썬/블록, 자동 백업·되돌리기), `entry_get_script`, `entry_find_usage`(사용처 찾기), `entry_define_function`, `entry_data`, `entry_block_reference`, `entry_set_coding_mode` |
+| 실행/검증 | `entry_run`(조건 기다리기), `entry_input`(키·마우스·대답·신호, 받은 스크립트 확인), `entry_screenshot`(프레임 시트), `entry_runtime_state`(소리 재생 기록) |
 | 고급 | `entry_eval_js` |
 
 ## 환경변수 (선택)

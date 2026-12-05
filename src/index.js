@@ -124,7 +124,60 @@ async function bridgeT(timeoutMs, fn, ...args) {
       await sleep(500);
     }
   }
-  return cdp.callT(timeoutMs, fn, ...args);
+  try {
+    return await cdp.callT(timeoutMs, fn, ...args);
+  } catch (e) {
+    // the call keeps running inside Entry after a time-out: say so, so the same work is not started twice
+    if (/CDP Runtime\.evaluate timeout/.test(e.message)) throw new Error(`엔트리 작업(${fn})이 ${Math.round(timeoutMs / 1000)}초 안에 끝나지 않았습니다. 엔트리 안에서는 아직 진행 중일 수 있으니 같은 작업을 바로 다시 하지 말고, 잠시 뒤 entry_status로 상태를 확인하세요.`);
+    throw e;
+  }
+}
+
+// wait (inside Entry, in chunks under the CDP time limit) until the conditions hold
+async function waitUntilLoop(until, any, timeoutMs) {
+  const total = Math.max(0, Math.min(Number(timeoutMs) || 10000, 600000));
+  const t0 = Date.now();
+  let r;
+  do {
+    const chunk = Math.min(45000, Math.max(0, total - (Date.now() - t0)));
+    r = await bridgeT(chunk + 20000, 'waitUntil', until, { any: !!any, maxMs: chunk });
+    if (r.met || r.stopped) break;
+  } while (Date.now() - t0 < total);
+  const out = { met: r.met, ms: Date.now() - t0, values: r.values };
+  if (r.stopped) out.note = '작품 실행이 멈춰서 기다리기를 끝냈습니다.';
+  else if (!r.met) out.note = `${total}ms 안에 조건이 맞지 않았습니다.`;
+  return out;
+}
+
+// ------------------------------------------------------------------ script backups (before entry_set_script replaces code)
+const SCRIPT_BACKUP = path.join(HOME, 'backup', 'scripts');
+const stampNow = () => new Date().toISOString().replace(/[-:]/g, '').replace('T', '_').replace('.', '_').slice(0, 19);
+async function backupScript(object, tag) {
+  const b = await bridge('scriptBackup', object);
+  if (!b.threads.length) return null;
+  fs.mkdirSync(SCRIPT_BACKUP, { recursive: true });
+  // project name + object id: a new project's default object has the same id in every project
+  const key = backupKey(b);
+  const file = path.join(SCRIPT_BACKUP, `${key}__${stampNow()}${tag ? '__' + tag : ''}.json`);
+  fs.writeFileSync(file, JSON.stringify({ project: b.project, object: b.name, id: b.id, savedAt: new Date().toISOString(), blocks: b.blocks, threads: b.threads }));
+  // keep the newest 20 per object
+  const mine = scriptBackups(b);
+  mine.slice(0, Math.max(0, mine.length - 20)).forEach((f) => {
+    try {
+      fs.unlinkSync(path.join(SCRIPT_BACKUP, f));
+    } catch (e) {}
+  });
+  return file;
+}
+const backupProject = (b) => safeName(b.project || 'project').replace(/__/g, '_');
+const backupKey = (b) => `${backupProject(b)}__${safeName(b.name).replace(/__/g, '_')}__${b.id}`;
+// same project and object id (the object's name may have changed); newest last
+function scriptBackups(b) {
+  if (!fs.existsSync(SCRIPT_BACKUP)) return [];
+  return fs
+    .readdirSync(SCRIPT_BACKUP)
+    .filter((f) => f.startsWith(backupProject(b) + '__') && f.includes(`__${b.id}__`) && f.endsWith('.json'))
+    .sort((x, y) => x.split('__').slice(3).join('__').localeCompare(y.split('__').slice(3).join('__')));
 }
 
 // a project file the user named: relative paths are looked up in the work folder (projects, then home)
@@ -849,16 +902,66 @@ tool(
     "blocks: 스레드 배열 [[이벤트블록, 블록, ...], [...]] (compact 형식, entry_guide 참고). 숫자/문자 리터럴, 드롭다운은 값 또는 이름(변수/신호/오브젝트/모양/소리/장면 이름 → id 자동 변환).",
     "mode='replace'(기본: 기존 코드 전부 교체) | 'append'(기존 코드 뒤에 스레드 추가).",
     '결과의 warnings를 반드시 확인하세요(없는 모양/변수 등).',
+    "바꾸기 전 코드는 작업폴더/backup/scripts에 자동 백업됩니다(오브젝트마다 최근 20개, 결과의 backup). 되돌리기: restore='last'(마지막으로 바꾸기 전 코드), restore='list'(백업 목록), restore='<백업 파일 이름>'. 되돌릴 때도 그 직전 코드를 백업합니다.",
   ].join('\n'),
   {
     object: z.string().describe('오브젝트 이름 또는 id'),
     python: z.string().optional(),
     blocks: BlockArray.optional(),
     mode: z.enum(['replace', 'append']).optional(),
+    restore: z.string().optional().describe("백업에서 되돌리기: 'last' | 'list' | 백업 파일 이름"),
   },
-  async ({ object, python, blocks, mode = 'replace' }) => {
+  async ({ object, python, blocks, mode = 'replace', restore }) => {
+    if (restore) {
+      const cur = await bridge('scriptBackup', object);
+      const files = scriptBackups(cur);
+      if (restore === 'list') {
+        return text({
+          object: cur.name,
+          folder: SCRIPT_BACKUP,
+          backups: files
+            .slice()
+            .reverse()
+            .map((f) => {
+              let blocks;
+              try {
+                blocks = JSON.parse(fs.readFileSync(path.join(SCRIPT_BACKUP, f), 'utf8')).blocks;
+              } catch (e) {}
+              return { file: f, blocks };
+            }),
+        });
+      }
+      let file;
+      if (restore === 'last') {
+        const plain = files.filter((f) => !f.endsWith('__before-restore.json'));
+        if (!plain.length) throw new Error(`"${cur.name}"의 코드 백업이 없습니다 (${SCRIPT_BACKUP}).`);
+        file = path.join(SCRIPT_BACKUP, plain[plain.length - 1]);
+      } else file = path.isAbsolute(restore) ? restore : path.join(SCRIPT_BACKUP, restore);
+      if (!fs.existsSync(file)) throw new Error('백업 파일 없음: ' + file);
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const before = await backupScript(object, 'before-restore');
+      const r = await bridge('loadRawScript', object, data.threads);
+      r.restoredFrom = path.basename(file);
+      if (before) r.backupOfReplaced = path.basename(before);
+      return text(r);
+    }
     if (python === undefined && blocks === undefined) throw new Error('python 또는 blocks 중 하나가 필요합니다.');
-    return text(await bridge('setScript', { object, python, blocks, mode }));
+    let backup = null;
+    try {
+      backup = await backupScript(object);
+    } catch (e) {
+      if (/찾을 수 없습니다/.test(e.message)) throw e;
+    }
+    let r;
+    try {
+      r = await bridge('setScript', { object, python, blocks, mode });
+    } catch (e) {
+      // nothing changed: drop the backup so restore='last' keeps pointing at a real earlier version
+      if (backup) fs.rmSync(backup, { force: true });
+      throw e;
+    }
+    if (backup) r.backup = path.basename(backup);
+    return text(r);
   }
 );
 
@@ -913,9 +1016,25 @@ tool(
 tool(
   server,
   'entry_run',
-  "작품 실행 제어. action='start'(시작하기 버튼), 'stop', 'restart'. 실행은 첫 장면에서 시작합니다(scene으로 장면 지정, scene='current'면 편집기에서 선택한 장면). 정지하면 실행 전 변수/리스트 값으로 되돌아갑니다. wait_ms만큼 기다린 뒤 결과를 돌려주며, 에러/경고 로그는 항상 포함됩니다. 토큰 절약을 위해 screenshot/state는 기본 false — 눈으로 확인해야 할 때만 screenshot=true, 변수/오브젝트 값이 필요할 때만 state=true로 켜세요.",
-  { action: z.enum(['start', 'stop', 'restart']), scene: z.string().optional().describe("시작할 장면 이름 (기본: 첫 장면, 'current': 지금 선택된 장면)"), wait_ms: z.number().int().optional(), screenshot: z.boolean().optional(), state: z.boolean().optional() },
-  async ({ action, scene, wait_ms = 1000, screenshot = false, state = false }) => {
+  [
+    "작품 실행 제어. action='start'(시작하기 버튼), 'stop', 'restart', 'wait'(실행 중인 작품을 그대로 두고 기다리기만). 실행은 첫 장면에서 시작합니다(scene으로 장면 지정, scene='current'면 편집기에서 선택한 장면). 정지하면 실행 전 변수/리스트 값으로 되돌아갑니다.",
+    'wait_ms만큼 기다린 뒤 결과를 돌려줍니다. 정해진 시간 대신 조건을 기다리려면 until(조건 하나 또는 배열, 기본은 모두 만족, until_any=true면 하나라도)과 timeout_ms(기본 10000, 최대 600000)를 주세요. 조건은 엔트리 안에서 약 10ms마다 확인합니다:',
+    "{variable:'단계', op:'==', value:3} (op: == != > >= < <= contains, 오브젝트 지역 변수는 object 추가) / {list:'목록', op:'>=', value:5}(길이) / {list:'목록', value:'사과'}(포함) / {object:'주인공', prop:'x'|'y'|'size'|'direction'|'rotation'|'visible'|'picture'|'text'|'saying'|'clones', op, value} / {scene:'결과'} / {engine:'stop'} / {answer_waiting:true} / {sound_played:'소리이름'}",
+    '결과의 until.met(조건 만족 여부), ms(걸린 시간), values(그때 값)를 확인하세요. 작품이 멈추면 바로 끝납니다. sounds=true면 이번 실행에서 재생된 소리 기록도 줍니다.',
+    '에러/경고 로그는 항상 포함됩니다. 토큰 절약을 위해 screenshot/state는 기본 false — 눈으로 확인해야 할 때만 screenshot=true, 변수/오브젝트 값이 필요할 때만 state=true로 켜세요.',
+  ].join('\n'),
+  {
+    action: z.enum(['start', 'stop', 'restart', 'wait']),
+    scene: z.string().optional().describe("시작할 장면 이름 (기본: 첫 장면, 'current': 지금 선택된 장면)"),
+    wait_ms: z.number().int().optional(),
+    until: z.union([z.record(z.string(), z.any()), z.array(z.record(z.string(), z.any()))]).optional().describe('기다릴 조건 (설명 참고)'),
+    until_any: z.boolean().optional(),
+    timeout_ms: z.number().int().optional().describe('until의 최대 대기 시간 (기본 10000)'),
+    sounds: z.boolean().optional().describe('이번 실행에서 재생된 소리 기록 포함'),
+    screenshot: z.boolean().optional(),
+    state: z.boolean().optional(),
+  },
+  async ({ action, scene, wait_ms = 1000, until, until_any, timeout_ms, sounds = false, screenshot = false, state = false }) => {
     await ensureConnected();
     await sleep(50);
     const logStart = cdp.logs.length;
@@ -925,13 +1044,17 @@ tool(
       const s = await bridge('stop');
       if (s.restoredValues) res.restoredValues = s.restoredValues;
     }
-    if (action !== 'stop') {
+    if (action === 'start' || action === 'restart') {
       const r = await bridge('run', { scene });
       if (r.scene) res.scene = r.scene;
-      if (wait_ms > 0) await sleep(Math.min(wait_ms, 60000));
+    }
+    if (action !== 'stop') {
+      if (until) res.until = await waitUntilLoop(until, until_any, timeout_ms);
+      else if (wait_ms > 0) await sleep(Math.min(wait_ms, 60000));
     }
     const content = [];
     res.engine = (await bridge('runtimeState', { objects: [] })).engine;
+    if (sounds) res.sounds = await bridge('soundState', { loaded: false });
     if (state) Object.assign(res, await bridge('runtimeState'));
     const logs = cdp.logs.slice(logStart).filter((l) => /error|exception/i.test(l.level) && Date.now() - l.t < 120000);
     const toasts = await cdp.evaluate(`window.__entryMcp.logs.slice(${bridgeLogStart})`);
@@ -945,10 +1068,35 @@ tool(
 tool(
   server,
   'entry_screenshot',
-  "화면 캡처. target='stage'(실행 화면만, 기본값, 이미지 작음) | 'window'(엔트리 전체 창: 블록 편집기 포함, 이미지 훨씬 큼 — 편집기 자체를 봐야 할 때만). save_as를 주면 작업폴더/screenshots에 PNG로도 저장.",
-  { target: z.enum(['stage', 'window']).optional(), save_as: z.string().optional() },
-  async ({ target = 'stage', save_as }) => {
+  [
+    "화면 캡처. target='stage'(실행 화면만, 기본값, 이미지 작음) | 'window'(엔트리 전체 창: 블록 편집기 포함, 이미지 훨씬 큼 — 편집기 자체를 봐야 할 때만). save_as를 주면 작업폴더/screenshots에 PNG로도 저장.",
+    '움직임·깜박임·전환처럼 한 장으로 안 보이는 것은 frames(2~60장)와 interval_ms(기본 100, 최소 16 = 한 프레임)로 무대를 여러 번 찍어 한 장의 시트 PNG로 받으세요(각 칸에 번호와 시작부터 지난 ms 표시, 작업폴더/screenshots에 저장). 실행 중일 때 쓰세요. columns(열 수), cell_width(칸 너비, 기본 240).',
+  ].join('\n'),
+  {
+    target: z.enum(['stage', 'window']).optional(),
+    save_as: z.string().optional(),
+    frames: z.number().int().optional(),
+    interval_ms: z.number().int().optional(),
+    columns: z.number().int().optional(),
+    cell_width: z.number().int().optional(),
+  },
+  async ({ target = 'stage', save_as, frames, interval_ms = 100, columns, cell_width }) => {
     await ensureConnected();
+    if (frames) {
+      const n = Math.max(2, Math.min(frames, 60));
+      const iv = Math.max(16, interval_ms);
+      if (n * iv > 60000) throw new Error(`frames × interval_ms가 60초를 넘습니다 (${n} × ${iv}ms). 장수나 간격을 줄이세요.`);
+      const fr = await bridgeT(n * iv + 30000, 'captureFrames', { frames: n, intervalMs: iv, columns, cellWidth: cell_width });
+      let out = wpath(save_as || `frames_${stampNow()}.png`, 'screenshots');
+      if (!/\.png$/i.test(out)) out += '.png';
+      fs.mkdirSync(path.dirname(out), { recursive: true });
+      fs.writeFileSync(out, Buffer.from(fr.png, 'base64'));
+      const info = { saved: out, frames: fr.frames, intervalMs: fr.intervalMs, times: fr.times, grid: `${fr.columns}×${fr.rows}`, engine: fr.engine };
+      const late = fr.times.some((t, i) => t - i * fr.intervalMs > Math.max(50, fr.intervalMs));
+      if (late) info.note = '일부 칸이 예정보다 늦게 찍혔습니다(times 참고). 엔트리 창이 가려져 있으면 느려질 수 있습니다.';
+      if (fr.engine !== 'run') info.note = (info.note ? info.note + ' ' : '') + '작품이 실행 중이 아니라서 같은 화면이 반복됩니다.';
+      return { content: [{ type: 'text', text: JSON.stringify(info, null, 1) }, { type: 'image', data: fr.png, mimeType: 'image/png' }] };
+    }
     const img = await stageScreenshot(target);
     const content = [img];
     if (save_as) {
@@ -965,9 +1113,26 @@ tool(
 tool(
   server,
   'entry_runtime_state',
-  '실행 상태 조회: 엔진 상태, 변수/리스트 값, 지금 장면 오브젝트의 위치/크기/방향/모양/말풍선/복제본 수, 대답 값. variables/lists/objects에 이름 목록을 주면 그것만 돌려줍니다(하나라도 주면 주지 않은 항목은 빠짐 — 예: variables:["점수"]만 주면 점수 값만).',
-  { variables: z.array(z.string()).optional(), lists: z.array(z.string()).optional(), objects: z.array(z.string()).optional() },
-  async ({ variables, lists, objects }) => text(await bridge('runtimeState', { variables, lists, objects }))
+  '실행 상태 조회: 엔진 상태, 변수/리스트 값, 지금 장면 오브젝트의 위치/크기/방향/모양/말풍선/복제본 수, 대답 값. variables/lists/objects에 이름 목록을 주면 그것만 돌려줍니다(하나라도 주면 주지 않은 항목은 빠짐 — 예: variables:["점수"]만 주면 점수 값만). sounds=true면 이번 실행에서 재생된 소리 기록(시작부터 ms, 소리, 오브젝트, 성공 여부, 모든 소리 멈춤)과 아직 로드되지 않은 소리 목록(notLoaded)을 줍니다(sounds만 주면 소리 정보만).',
+  { variables: z.array(z.string()).optional(), lists: z.array(z.string()).optional(), objects: z.array(z.string()).optional(), sounds: z.boolean().optional() },
+  async ({ variables, lists, objects, sounds }) => {
+    const filtered = [variables, lists, objects].some(Array.isArray);
+    if (sounds && !filtered) {
+      const st = await bridge('runtimeState', { objects: [] });
+      return text({ engine: st.engine, scene: st.scene, sounds: await bridge('soundState') });
+    }
+    const st = await bridge('runtimeState', { variables, lists, objects });
+    if (sounds) st.sounds = await bridge('soundState');
+    return text(st);
+  }
+);
+
+tool(
+  server,
+  'entry_find_usage',
+  '이름으로 변수·리스트·신호·함수·모양·소리·오브젝트·장면을 쓰는 곳(오브젝트와 스레드 번호, 또는 함수 이름)을 찾습니다. 지우거나 이름을 바꾸거나 교체하기 전에 확인하세요. 같은 이름이 여러 종류에 있으면 kind로 좁히세요. 스레드 번호는 entry_get_script의 thread와 같습니다.',
+  { name: z.string(), kind: z.enum(['variable', 'list', 'message', 'function', 'picture', 'sound', 'object', 'scene']).optional() },
+  async ({ name, kind }) => text(await bridge('findUsage', name, kind))
 );
 
 tool(
@@ -982,36 +1147,69 @@ tool(
     "{type:'mouse_down'|'mouse_up', x, y}",
     "{type:'text', text, submit?:true} (묻고 기다리기 대답 입력)",
     "{type:'wait', ms}",
+    "{type:'wait_until', until:{...}, any?:false, timeout_ms?:10000} (조건이 될 때까지 기다리기, 조건 형식은 entry_run의 until과 같음)",
+    "{type:'signal', name} (신호 보내기: 그 신호를 받는 코드를 바로 실행)",
+    "{type:'object_click', object, duration_ms?} (좌표와 상관없이 그 오브젝트를 클릭한 것으로: '오브젝트를 클릭했을 때' 실행)",
+    '결과의 received에 입력마다 실제로 시작된 스크립트(오브젝트: 이벤트)가 나옵니다. 비어 있으면 그 입력을 받는 코드가 없거나 실행 중이 아닙니다. 엔트리는 글 입력칸에 포커스가 있으면 키 이벤트를 무시하므로, 시작 전에 포커스를 풀어 줍니다(focusReleased).',
     '토큰 절약을 위해 screenshot/state는 기본 false — 결과를 눈으로/값으로 확인해야 할 때만 켜세요.',
   ].join('\n'),
   { events: z.array(z.record(z.string(), z.any())), screenshot: z.boolean().optional(), state: z.boolean().optional() },
   async ({ events, screenshot = false, state = false }) => {
     await ensureConnected();
     const rect = await bridge('stageRect');
+    const released = await bridge('releaseFocus');
     const done = [];
-    for (const ev of events) {
-      const t = ev.type;
-      if (t === 'wait') await sleep(Math.min(Number(ev.ms) || 0, 30000));
-      else if (t === 'key' || t === 'key_down' || t === 'key_up') {
-        const kc = keyCodeOf(ev.key);
-        const keyName = KEY_NAMES[kc] || String.fromCharCode(kc).toLowerCase();
-        if (t !== 'key_up') await cdp.key('rawKeyDown', kc, keyName);
-        if (t === 'key') await sleep(Math.min(Number(ev.duration_ms) || 100, 30000));
-        if (t !== 'key_down') await cdp.key('keyUp', kc, keyName);
-      } else if (t === 'click' || t === 'mouse_down' || t === 'mouse_up' || t === 'mouse_move') {
-        const { cx, cy } = stageToClient(rect, ev.x || 0, ev.y || 0);
-        await cdp.mouse('mouseMoved', cx, cy);
-        if (t === 'click' || t === 'mouse_down') await cdp.mouse('mousePressed', cx, cy);
-        if (t === 'click') await sleep(60);
-        if (t === 'click' || t === 'mouse_up') await cdp.mouse('mouseReleased', cx, cy);
-      } else if (t === 'text') {
-        const ans = await bridge('submitAnswer', { text: String(ev.text), submit: ev.submit });
-        if (!ans.answered && ans.waiting === false) throw new Error(ans.note);
-      } else throw new Error('알 수 없는 이벤트 type: ' + t);
-      done.push(t);
+    const labels = [];
+    const waits = [];
+    await bridge('probeStart');
+    let rec;
+    try {
+      for (let i = 0; i < events.length; i++) {
+        const ev = events[i];
+        const t = ev.type;
+        await bridge('probeStep', i);
+        if (t === 'wait') await sleep(Math.min(Number(ev.ms) || 0, 30000));
+        else if (t === 'wait_until') waits.push(Object.assign({ step: i }, await waitUntilLoop(ev.until, ev.any, ev.timeout_ms)));
+        else if (t === 'key' || t === 'key_down' || t === 'key_up') {
+          const kc = keyCodeOf(ev.key);
+          const keyName = KEY_NAMES[kc] || String.fromCharCode(kc).toLowerCase();
+          if (t !== 'key_up') await cdp.key('rawKeyDown', kc, keyName);
+          if (t === 'key') await sleep(Math.min(Number(ev.duration_ms) || 100, 30000));
+          if (t !== 'key_down') await cdp.key('keyUp', kc, keyName);
+          if (t !== 'key_up') labels[i] = `${t} ${ev.key}`;
+        } else if (t === 'click' || t === 'mouse_down' || t === 'mouse_up' || t === 'mouse_move') {
+          const { cx, cy } = stageToClient(rect, ev.x || 0, ev.y || 0);
+          await cdp.mouse('mouseMoved', cx, cy);
+          if (t === 'click' || t === 'mouse_down') await cdp.mouse('mousePressed', cx, cy);
+          if (t === 'click') await sleep(60);
+          if (t === 'click' || t === 'mouse_up') await cdp.mouse('mouseReleased', cx, cy);
+          if (t !== 'mouse_move') labels[i] = `${t} (${ev.x || 0}, ${ev.y || 0})`;
+        } else if (t === 'text') {
+          const ans = await bridge('submitAnswer', { text: String(ev.text), submit: ev.submit });
+          if (!ans.answered && ans.waiting === false) throw new Error(ans.note);
+        } else if (t === 'signal') {
+          await bridge('fireSignal', String(ev.name));
+          labels[i] = `signal ${ev.name}`;
+        } else if (t === 'object_click') {
+          await bridge('fireObjectClick', String(ev.object), ev.duration_ms);
+          labels[i] = `object_click ${ev.object}`;
+        } else throw new Error('알 수 없는 이벤트 type: ' + t);
+        done.push(t);
+      }
+    } finally {
+      rec = await bridge('probeStop').catch(() => ({}));
     }
+    const received = [];
+    labels.forEach((label, i) => {
+      if (!label) return;
+      const started = Object.entries(rec[i] || {}).flatMap(([event, who]) => Object.entries(who).map(([obj, n]) => `${obj}: ${event}${n > 1 ? ' ×' + n : ''}`));
+      received.push(started.length ? { input: label, started } : { input: label, started: [], note: '이 입력으로 시작된 스크립트가 없습니다 (받는 코드가 없거나 실행 중이 아님. "키가 눌러져 있는가" 같은 판단 블록은 여기 나오지 않음)' });
+    });
     const content = [];
     const res = { done };
+    if (released) res.focusReleased = released;
+    if (received.length) res.received = received;
+    if (waits.length) res.waits = waits;
     if (state) res.state = await bridge('runtimeState');
     content.push({ type: 'text', text: JSON.stringify(res, null, 1) });
     if (screenshot) content.push(await stageScreenshot('stage'));

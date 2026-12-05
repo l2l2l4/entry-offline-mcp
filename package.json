@@ -1,6 +1,6 @@
 {
   "name": "entry-offline-mcp",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "MCP server that lets AI agents (Claude, Codex, ...) build Entry(엔트리) block-coding / Entry-Python projects by driving the locally installed Entry offline app (Windows and macOS)",
   "keywords": [
     "mcp",

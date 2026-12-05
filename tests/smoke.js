@@ -162,7 +162,7 @@ const check = (name, fn) => Promise.resolve().then(fn).then(() => { results.push
     await check('tools/list returns the Entry tools', async () => {
       const l = await client.listTools();
       assert.ok(l.tools.length >= 20, 'tool count ' + l.tools.length);
-      for (const n of ['entry_launch', 'entry_status', 'entry_set_script']) assert.ok(l.tools.some((t) => t.name === n), 'missing ' + n);
+      for (const n of ['entry_launch', 'entry_status', 'entry_set_script', 'entry_find_usage']) assert.ok(l.tools.some((t) => t.name === n), 'missing ' + n);
       console.log('     tools:', l.tools.length);
     });
     await check('entry_status without Entry says not connected (no crash)', async () => {

@@ -3,7 +3,7 @@
 // It defines window.__entryMcp, a helper layer on top of the Entry (entryjs) runtime.
 // It must be plain browser JS (no require / import).
 (function () {
-  const VERSION = 38;
+  const VERSION = 39;
   if (window.__entryMcp && window.__entryMcp.VERSION === VERSION) return;
 
   const M = { VERSION };
@@ -27,8 +27,10 @@
         const orig = Entry.toast[k];
         if (typeof orig !== 'function') return;
         Entry.toast[k] = function (title, message) {
-          M.logs.push({ t: Date.now(), level: 'toast-' + k, text: String(title || '') + ' | ' + String(message || '') });
-          if (M.logs.length > 300) M.logs.splice(0, M.logs.length - 300);
+          // the hook outlives a bridge re-inject: write to the current helper's log
+          const L = (window.__entryMcp && window.__entryMcp.logs) || M.logs;
+          L.push({ t: Date.now(), level: 'toast-' + k, text: String(title || '') + ' | ' + String(message || '') });
+          if (L.length > 300) L.splice(0, L.length - 300);
           return orig.apply(this, arguments);
         };
       });
@@ -739,6 +741,52 @@
     }
   }
 
+  // "undefined command" errors: suggest the closest Entry.* commands, or say that a user function is missing
+  const PY_SYNONYMS = { say: 'print', speak: 'print', sleep: 'wait_for_sec', wait: 'wait_for_sec', goto: 'set_xy', go_to: 'set_xy' };
+  let pyCommands = null;
+  function entryPyCommands() {
+    if (pyCommands) return pyCommands;
+    const set = new Set();
+    Object.values(Entry.block).forEach((b) => {
+      const py = b && b.syntax && b.syntax.py;
+      (Array.isArray(py) ? py : []).forEach((s) => {
+        const m = String(typeof s === 'string' ? s : (s && s.syntax) || '').match(/^Entry\.([A-Za-z_][\w]*)\(/);
+        if (m) set.add(m[1]);
+      });
+    });
+    return (pyCommands = [...set]);
+  }
+  function editDistance(a, b) {
+    const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+    for (let j = 1; j <= b.length; j++) d[0][j] = j;
+    for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    return d[a.length][b.length];
+  }
+  function commandHint(line, masked) {
+    let out = '';
+    const cmds = entryPyCommands();
+    (line.match(/\bEntry\.([A-Za-z_]\w*)\s*\(/g) || []).forEach((call) => {
+      const name = call.replace(/^Entry\./, '').replace(/\s*\($/, '');
+      if (cmds.includes(name)) return;
+      const near = cmds
+        .map((c) => [c, editDistance(name, c)])
+        .filter(([c, d]) => d <= Math.max(2, Math.floor(name.length / 3)) || c.startsWith(name) || name.startsWith(c))
+        .sort((x, y) => x[1] - y[1])
+        .slice(0, 3)
+        .map(([c]) => c);
+      if (PY_SYNONYMS[name] && !near.includes(PY_SYNONYMS[name])) near.unshift(PY_SYNONYMS[name]);
+      out += `\n도움말: Entry.${name}는 없는 명령입니다.` + (near.length ? ` 비슷한 명령: ${near.map((c) => 'Entry.' + c + '()').join(', ')}` : '') + ' (entry_block_reference {query:"키워드"}로 찾을 수 있습니다)';
+    });
+    const BUILTIN = new Set(['len', 'range', 'int', 'float', 'str', 'abs', 'print', 'if', 'while', 'for', 'and', 'or', 'not', 'in', 'def', 'return']);
+    (line.match(/(^|[^\w.])([\p{L}_][\p{L}\p{N}_]*)\s*\(/gu) || []).forEach((m) => {
+      const name = m.replace(/^[^\p{L}_]*/u, '').replace(/\s*\($/, '');
+      if (BUILTIN.has(name) || /^when_/.test(name)) return;
+      const defined = new RegExp('(^|\\n)\\s*def\\s+' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\(', 'u').test(masked);
+      if (!defined && !Object.values(vc().functions_).some((f) => funcName(f) === name)) out += `\n도움말: 함수 ${name}()가 없습니다. 이 코드 안에 def ${name}(...):로 정의하거나 entry_define_function으로 먼저 만드세요.`;
+    });
+    return out;
+  }
+
   // ---------------------------------------------------------------- Python <-> blocks
   M.pythonToThreads = function (code, obj) {
     if (obj) Entry.container.selectObject(obj.id);
@@ -841,6 +889,11 @@
       let hint = '';
       const masked = userLines.map(maskLine).join('\n');
       if (/(^|[^\w.])str\s*\(/.test(masked)) hint += '\n도움말: 엔트리파이썬은 str()을 지원하지 않습니다. "점수: " + 점수 처럼 그냥 +로 이으면 엔트리가 글자로 이어 붙입니다.';
+      if (line !== undefined && userLines[line - 1] !== undefined) {
+        try {
+          hint += commandHint(maskLine(userLines[line - 1]), masked);
+        } catch (x) {}
+      }
       fail('파이썬 변환 오류' + (line !== undefined ? ` (line ${line})` : '') + ': ' + msg + (line !== undefined && userLines[line - 1] !== undefined ? '\n> ' + userLines[line - 1] : '') + hint);
     }
   };
@@ -1116,8 +1169,34 @@
     M.ensureWatermarkVar();
     if (!name) fail('name이 필요합니다.');
     const existing = findFunction(name);
+    // Entry deletes every call block of a function when it is removed: keep the scripts that call it
+    // and put them back after the new definition (same id), so redefining does not break callers.
+    let callers = null;
     if (existing) {
       if (replace === false) fail(`함수 "${name}"가 이미 있습니다.`);
+      const ft = '"func_' + existing.id + '"';
+      const calls = (json) => JSON.stringify(json).split(ft).length - 1;
+      callers = { objects: [], funcs: [], count: 0 };
+      allObjects().forEach((o) => {
+        const json = o.script.toJSON();
+        const n = calls(json);
+        if (n) {
+          callers.objects.push({ o, json });
+          callers.count += n;
+        }
+      });
+      Object.values(vc().functions_).forEach((f) => {
+        if (f.id === existing.id) return;
+        const json = f.content.toJSON();
+        const n = calls(json);
+        if (n) {
+          callers.funcs.push({ f, json });
+          callers.count += n;
+        }
+      });
+      try {
+        callers.original = (vc().getFunctionJSON ? vc().getFunctionJSON() : []).find((f) => f.id === existing.id) || null;
+      } catch (e) {}
       vc().removeFunction({ id: existing.id });
     }
     const funcId = existing ? existing.id : hash();
@@ -1153,23 +1232,58 @@
     if (python) {
       fail('함수 본문은 blocks(JSON)로 지정하세요. (파이썬으로 함수를 만들려면 entry_set_script의 python 코드 안에 def 함수를 작성하면 자동 생성됩니다)');
     }
-    bodyThreads = (body || []).map((b) => M.normalizeBlock(b, fctx));
-    header.statements = [bodyThreads];
-    if (isValue) {
-      const rv = returnValue === undefined ? '' : returnValue;
-      header.params[3] = typeof rv === 'object' && rv !== null ? M.normalizeBlock(rv, fctx) : literalBlock(rv, { type: 'text' });
-      if (!header.params[3].id) header.params[3] = M.normalizeBlock(header.params[3], fctx);
+    try {
+      bodyThreads = (body || []).map((b) => M.normalizeBlock(b, fctx));
+      header.statements = [bodyThreads];
+      if (isValue) {
+        const rv = returnValue === undefined ? '' : returnValue;
+        header.params[3] = typeof rv === 'object' && rv !== null ? M.normalizeBlock(rv, fctx) : literalBlock(rv, { type: 'text' });
+        if (!header.params[3].id) header.params[3] = M.normalizeBlock(header.params[3], fctx);
+      }
+    } catch (e) {
+      // bad body: drop the half-made function and put the old one (and its callers) back
+      try {
+        vc().removeFunction({ id: funcId });
+        if (callers && callers.original) {
+          vc().appendFunctions([callers.original]);
+          restoreCallers(callers);
+        }
+        vc().updateList();
+      } catch (x) {}
+      throw e;
     }
     vc().removeFunction({ id: funcId });
     funcJson.content = JSON.stringify([[header]]);
     vc().appendFunctions([funcJson]);
     vc().updateList();
+    const keptCalls = restoreCallers(callers);
     try {
       Entry.playground.blockMenu && Entry.playground.blockMenu.deleteRendered && Entry.playground.blockMenu.deleteRendered('func');
       Entry.playground.reloadPlayground();
     } catch (e) {}
-    return { id: funcId, name, kind: isValue ? 'value' : 'normal', blockType: 'func_' + funcId, params: Object.keys(paramTypes), blocks: fctx.count, warnings: fctx.warnings };
+    const res = { id: funcId, name, kind: isValue ? 'value' : 'normal', blockType: 'func_' + funcId, params: Object.keys(paramTypes), blocks: fctx.count, warnings: fctx.warnings };
+    if (keptCalls) res.keptCalls = keptCalls;
+    return res;
   };
+  // put back the scripts that called a function after it was removed and defined again under the same id
+  function restoreCallers(callers) {
+    if (!callers || !callers.count) return 0;
+    callers.objects.forEach(({ o, json }) => {
+      try {
+        o.script.load(json);
+      } catch (e) {}
+    });
+    callers.funcs.forEach(({ f, json }) => {
+      try {
+        const live = vc().functions_[f.id];
+        if (live) live.content.load(json);
+      } catch (e) {}
+    });
+    try {
+      if (Entry.playground.object) M.refreshBoard(Entry.playground.object);
+    } catch (e) {}
+    return callers.count;
+  }
 
   M.functionInfo = function (f, withBody) {
     const chain = funcLabelChain(f);
@@ -1730,6 +1844,96 @@
     return { ok: problems.length === 0, checkedRefs: checked, problems: problems.slice(0, 200), totalProblems: problems.length };
   };
 
+  // Where is a variable / list / signal / function / picture / sound / object / scene used?
+  const USAGE_KINDS = ['variable', 'list', 'message', 'function', 'picture', 'sound', 'object', 'scene'];
+  M.findUsage = function (name, kind) {
+    const V = vc();
+    if (kind === 'signal') kind = 'message';
+    if (kind && !USAGE_KINDS.includes(kind)) fail(`kind는 ${USAGE_KINDS.join(', ')} 중 하나입니다.`);
+    const want = (k) => !kind || kind === k;
+    const n = String(name);
+    const targets = new Map(); // id (or func_<id>) -> {kind, name, owner}
+    const ownerName = (id) => (id ? (M.findObject(id, { optional: true }) || {}).name : undefined);
+    if (want('variable')) V.variables_.filter((v) => v.name_ === n).forEach((v) => targets.set(v.id_, { kind: 'variable', name: v.name_, owner: ownerName(v.object_) }));
+    if (want('list')) V.lists_.filter((v) => v.name_ === n).forEach((v) => targets.set(v.id_, { kind: 'list', name: v.name_, owner: ownerName(v.object_) }));
+    if (want('message')) V.messages_.filter((m) => m.name === n).forEach((m) => targets.set(m.id, { kind: 'message', name: m.name }));
+    if (want('function')) Object.values(V.functions_).filter((f) => funcName(f) === n).forEach((f) => targets.set('func_' + f.id, { kind: 'function', name: n }));
+    allObjects().forEach((o) => {
+      if (want('object') && o.name === n) targets.set(o.id, { kind: 'object', name: o.name });
+      if (want('picture')) o.pictures.filter((p) => p.name === n).forEach((p) => targets.set(p.id, { kind: 'picture', name: p.name, owner: o.name }));
+      if (want('sound')) o.sounds.filter((s) => s.name === n).forEach((s) => targets.set(s.id, { kind: 'sound', name: s.name, owner: o.name }));
+    });
+    if (want('scene')) scenes().filter((s) => s.name === n).forEach((s) => targets.set(s.id, { kind: 'scene', name: s.name }));
+    if (!targets.size) fail(`"${n}"${kind ? `(${kind})` : ''}를 찾지 못했습니다. 이름을 확인하세요.`);
+    const uses = [];
+    const count = new Map();
+    const hit = (t, where, block, parent) => {
+      count.set(t, (count.get(t) || 0) + 1);
+      const u = Object.assign({ kind: targets.get(t).kind }, where, { block });
+      // a dropdown-only reporter (get_sounds, get_pictures ...) inside another block: name the outer block too
+      if (parent && /^get_/.test(block)) u.in = parent;
+      if (uses.length < 300) uses.push(u);
+    };
+    const walk = (x, where, parent) => {
+      if (Array.isArray(x)) return x.forEach((y) => walk(y, where, parent));
+      if (!x || typeof x !== 'object' || typeof x.type !== 'string' || x.type === 'comment') return;
+      if (targets.has(x.type)) hit(x.type, where, 'call');
+      const schema = Entry.block[x.type];
+      ((schema && schema.params) || []).forEach((ps, i) => {
+        if (!ps || ps.type !== 'DropdownDynamic') return;
+        const v = (x.params || [])[i];
+        if (v !== null && v !== undefined && targets.has(String(v))) hit(String(v), where, x.type, parent);
+      });
+      (x.params || []).forEach((p) => {
+        if (p && typeof p === 'object') walk(p, where, x.type);
+      });
+      (x.statements || []).forEach((s) => walk(s, where));
+    };
+    allObjects().forEach((o) => {
+      let json = [];
+      try {
+        json = o.script.toJSON();
+      } catch (e) {}
+      json.filter((t) => !isCommentThread(t)).forEach((t, k) => walk(t, { object: o.name, thread: k }));
+    });
+    Object.values(V.functions_).forEach((f) => {
+      let json = [];
+      try {
+        json = f.content.toJSON();
+      } catch (e) {}
+      walk(json, { function: funcName(f) });
+    });
+    const found = [...targets.entries()].map(([id, t]) => Object.assign({}, t, { id: id.replace(/^func_/, ''), uses: count.get(id) || 0 }));
+    const res = { name: n, found, total: [...count.values()].reduce((a, b) => a + b, 0), uses };
+    if (res.total > uses.length) res.note = `처음 ${uses.length}곳만 보여 줍니다.`;
+    if (!res.total) res.note = '쓰는 블록이 없습니다.';
+    return res;
+  };
+
+  // the whole script of an object, for a backup before it is replaced
+  M.scriptBackup = function (ref) {
+    const o = M.findObject(ref);
+    const threads = o.script.toJSON().filter((t) => !isMemoThread(t));
+    let project;
+    try {
+      const ws = M.ws();
+      project = ws && ws._getProjectName ? ws._getProjectName() : undefined;
+    } catch (e) {}
+    return { id: o.id, name: o.name, project: project || '', threads, blocks: countBlocks([].concat(...threads)) };
+  };
+  M.loadRawScript = async function (ref, threads) {
+    await M.ensureStopped();
+    const o = M.findObject(ref);
+    if (!Array.isArray(threads)) fail('백업 파일의 형식이 맞지 않습니다.');
+    o.script.load(threads);
+    M.ensureWatermarkVar();
+    await M.refreshBoard(o);
+    const refs = M.checkRefs(o.id);
+    const res = { object: o.name, threads: threads.length };
+    if (!refs.ok) res.brokenRefs = refs.problems.slice(0, 20);
+    return res;
+  };
+
   M.renameAsset = function (object, kind, ref, newName) {
     const o = M.findObject(object);
     const arr = kind === 'sound' ? o.sounds : o.pictures;
@@ -2160,6 +2364,7 @@
       if (!M._base) M._base = valueSnapshot();
       M._runSnap = valueSnapshot();
     }
+    M.installHooks().runStart = Date.now();
     Entry.engine.toggleRun();
     await sleep(100);
     return { engine: Entry.engine.state, scene: Entry.scene.selectedScene && Entry.scene.selectedScene.name };
@@ -2180,6 +2385,365 @@
       M._lastRestored = left.map((d) => d.name);
     }
     M._runSnap = null;
+  };
+
+  // ---------------------------------------------------------------- test helpers: hooks, waits, events
+  // Hooks stay installed across bridge re-injects, so their data lives on window.
+  const hooks = () => (window.__entryMcpHooks = window.__entryMcpHooks || { sounds: [], probe: null, step: 0, runStart: 0 });
+  M.installHooks = function () {
+    const H = hooks();
+    try {
+      const S = window.createjs && createjs.Sound;
+      if (S && !S.play.__mcp) {
+        const play = S.play;
+        const hooked = function (src) {
+          const inst = play.apply(this, arguments);
+          try {
+            const L = window.__entryMcpHooks.sounds;
+            L.push({ t: Date.now(), id: typeof src === 'string' ? src : String((src && src.src) || src), state: inst && inst.playState });
+            if (L.length > 500) L.splice(0, L.length - 500);
+          } catch (e) {}
+          return inst;
+        };
+        hooked.__mcp = true;
+        S.play = hooked;
+      }
+      // "stop all sounds" (block, scene change, stop button) and "stop this object's / other objects' sounds"
+      const U = Entry.Utils;
+      if (U && typeof U.forceStopSounds === 'function' && !U.forceStopSounds.__mcp) {
+        const stopAll = U.forceStopSounds;
+        const st = function () {
+          try {
+            window.__entryMcpHooks.sounds.push({ t: Date.now(), id: null, state: 'stopAll' });
+          } catch (e) {}
+          return stopAll.apply(this, arguments);
+        };
+        st.__mcp = true;
+        U.forceStopSounds = st;
+      }
+      const B = Entry.block && Entry.block.sound_silent_all;
+      if (B && typeof B.func === 'function' && !B.func.__mcp) {
+        const f = B.func;
+        const g = function (sprite, script) {
+          try {
+            const target = script.getField('TARGET', script);
+            if (target !== 'all') window.__entryMcpHooks.sounds.push({ t: Date.now(), id: null, state: 'stop:' + target, object: sprite && sprite.parent && sprite.parent.name });
+          } catch (e) {}
+          return f.apply(this, arguments);
+        };
+        g.__mcp = true;
+        B.func = g;
+      }
+    } catch (e) {}
+    try {
+      const P = Entry.Code && Entry.Code.prototype;
+      if (P && P.raiseEvent && !P.raiseEvent.__mcp) {
+        const raise = P.raiseEvent;
+        const hooked = function (eventType, entity, value) {
+          const r = raise.apply(this, arguments);
+          try {
+            const h = window.__entryMcpHooks;
+            if (h.probe && r && r.length) h.probe.push({ step: h.step, event: eventType, value, object: entity && entity.parent && entity.parent.name, clone: !!(entity && entity.isClone), n: r.length });
+          } catch (e) {}
+          return r;
+        };
+        hooked.__mcp = true;
+        P.raiseEvent = hooked;
+      }
+    } catch (e) {}
+    return H;
+  };
+  M.installHooks();
+
+  const soundIndex = () => {
+    const idx = new Map();
+    allObjects().forEach((o) => (o.sounds || []).forEach((s) => idx.set(s.id, { name: s.name, object: o.name })));
+    return idx;
+  };
+  // sounds played since the run started (or the last `since`), and whether each sound is loaded
+  M.soundState = function (opts) {
+    opts = opts || {};
+    const H = hooks();
+    const idx = soundIndex();
+    const since = opts.all ? 0 : H.runStart || 0;
+    const t0 = H.runStart || since;
+    const log = H.sounds
+      .filter((e) => e.t >= since)
+      .map((e) => {
+        if (e.state === 'stopAll') return { ms: e.t - t0, stopAll: true };
+        if (/^stop:/.test(e.state)) return { ms: e.t - t0, stop: e.state.slice(5), object: e.object };
+        const s = idx.get(e.id) || {};
+        const r = { ms: e.t - t0, sound: s.name || e.id, object: s.object, ok: e.state !== 'playFailed' };
+        if (e.state && e.state !== 'playSucceeded' && e.state !== 'playFailed') r.state = e.state;
+        return r;
+      });
+    const res = { since: since ? 'run start' : 'all', played: log.slice(-(opts.limit || 100)) };
+    if (log.length > res.played.length) res.olderOmitted = log.length - res.played.length;
+    const failed = log.filter((e) => e.ok === false).length;
+    if (failed) res.failed = failed;
+    if (opts.loaded !== false) {
+      const notLoaded = [];
+      idx.forEach((s, id) => {
+        let ok = false;
+        try {
+          ok = !!(Entry.soundQueue && Entry.soundQueue.getResult && Entry.soundQueue.getResult(id));
+        } catch (e) {}
+        try {
+          ok = ok || (!!createjs.Sound._idHash[id] && createjs.Sound.loadComplete(id) === true);
+        } catch (e) {}
+        if (!ok) notLoaded.push(`${s.object}/${s.name}`);
+      });
+      res.sounds = idx.size;
+      if (notLoaded.length) res.notLoaded = notLoaded.slice(0, 50);
+    }
+    return res;
+  };
+
+  // conditions for waits: {variable, object?, op?, value} | {list, op?, value} (length, or op:'contains')
+  // | {object, prop, op?, value} | {engine} | {scene} | {answer_waiting} | {sound_played}
+  const OPS = ['==', '!=', '>', '>=', '<', '<=', 'contains'];
+  const num = (v) => (typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' && isFinite(Number(v)) ? Number(v) : null);
+  function compare(a, op, b) {
+    const na = num(a);
+    const nb = num(b);
+    const both = na !== null && nb !== null;
+    switch (op) {
+      case '==':
+        return both ? na === nb : String(a) === String(b);
+      case '!=':
+        return both ? na !== nb : String(a) !== String(b);
+      case '>':
+        return both ? na > nb : String(a) > String(b);
+      case '>=':
+        return both ? na >= nb : String(a) >= String(b);
+      case '<':
+        return both ? na < nb : String(a) < String(b);
+      case '<=':
+        return both ? na <= nb : String(a) <= String(b);
+      case 'contains':
+        return Array.isArray(a) ? a.some((x) => compare(x, '==', b)) : String(a).includes(String(b));
+    }
+    return false;
+  }
+  const findData = (kind, name, objectRef) => {
+    const arr = kind === 'list' ? vc().lists_ : vc().variables_;
+    const o = objectRef ? M.findObject(objectRef) : null;
+    const cands = arr.filter((v) => v.name_ === name || v.id_ === name);
+    const d = o ? cands.find((v) => v.object_ === o.id) : cands.find((v) => !v.object_) || cands[0];
+    if (!d) fail(`${kind === 'list' ? '리스트' : '변수'} "${name}"${o ? `(오브젝트 "${o.name}")` : ''}가 없습니다.`);
+    return d;
+  };
+  const OBJ_PROPS = ['x', 'y', 'size', 'direction', 'rotation', 'visible', 'picture', 'text', 'saying', 'clones'];
+  function condReader(c) {
+    if (!c || typeof c !== 'object') fail('조건은 {variable:"이름", op:"==", value:3} 같은 객체여야 합니다.');
+    const op = c.op || (c.list !== undefined && c.value !== undefined && typeof c.value !== 'number' ? 'contains' : '==');
+    if (!OPS.includes(op)) fail(`op는 ${OPS.join(' ')} 중 하나입니다: ${op}`);
+    if (c.variable !== undefined) {
+      const d = findData('variable', String(c.variable), c.object);
+      return { label: `${c.object ? c.object + '.' : ''}${c.variable}`, op, want: c.value, read: () => d.getValue() };
+    }
+    if (c.list !== undefined) {
+      const d = findData('list', String(c.list), c.object);
+      const items = () => (d.array_ || []).map((x) => x.data);
+      return op === 'contains' ? { label: `${c.list} 항목`, op, want: c.value, read: items, show: () => items().length + '개' } : { label: `${c.list} 길이`, op, want: c.value, read: () => items().length };
+    }
+    if (c.object !== undefined) {
+      const o = M.findObject(c.object);
+      const prop = c.prop || 'visible';
+      if (!OBJ_PROPS.includes(prop)) fail(`prop은 ${OBJ_PROPS.join(', ')} 중 하나입니다: ${prop}`);
+      const read = () => {
+        const e = o.entity;
+        switch (prop) {
+          case 'x':
+            return round(e.getX());
+          case 'y':
+            return round(e.getY());
+          case 'size':
+            return round(e.getSize());
+          case 'direction':
+            return round(e.getDirection());
+          case 'rotation':
+            return round(e.getRotation());
+          case 'visible':
+            return !!e.getVisible();
+          case 'picture':
+            return (o.pictures.find((p) => p.id === (e.picture && e.picture.id)) || {}).name;
+          case 'text':
+            return e.getText ? e.getText() : '';
+          case 'saying':
+            return e.dialog && e.dialog.message_ ? String(e.dialog.message_) : '';
+          case 'clones':
+            return o.clonedEntities ? o.clonedEntities.length : 0;
+        }
+      };
+      return { label: `${o.name}.${prop}`, op, want: c.value === undefined && prop === 'visible' ? true : c.value, read };
+    }
+    if (c.engine !== undefined) return { label: '엔진', op: '==', want: String(c.engine), read: () => Entry.engine.state, isEngine: true };
+    if (c.scene !== undefined) return { label: '장면', op: '==', want: String(c.scene), read: () => Entry.scene.selectedScene && Entry.scene.selectedScene.name };
+    if (c.answer_waiting !== undefined)
+      return {
+        label: '대답 기다림',
+        op: '==',
+        want: !!c.answer_waiting,
+        read: () => {
+          try {
+            return !!(Entry.stage.inputField && Entry.stage.inputField._isHidden === false);
+          } catch (e) {
+            return false;
+          }
+        },
+      };
+    if (c.sound_played !== undefined) {
+      const name = String(c.sound_played);
+      const ids = [];
+      soundIndex().forEach((s, id) => {
+        if (s.name === name) ids.push(id);
+      });
+      if (!ids.length) fail(`소리 "${name}"가 작품에 없습니다.`);
+      return { label: `소리 ${name} 재생`, op: '==', want: true, read: () => hooks().sounds.some((e) => e.t >= (hooks().runStart || 0) && ids.includes(e.id) && e.state !== 'playFailed') };
+    }
+    fail('조건에는 variable / list / object(+prop) / engine / scene / answer_waiting / sound_played 중 하나가 필요합니다.');
+  }
+  const asList = (u) => (Array.isArray(u) ? u : u ? [u] : []);
+  M.checkUntil = function (until, any) {
+    const rs = asList(until).map(condReader);
+    if (!rs.length) fail('until 조건이 비어 있습니다.');
+    const met = rs.map((r) => {
+      try {
+        return compare(r.read(), r.op, r.want);
+      } catch (e) {
+        return false;
+      }
+    });
+    const values = {};
+    rs.forEach((r) => {
+      try {
+        values[r.label] = r.show ? r.show() : r.read();
+      } catch (e) {
+        values[r.label] = '(읽기 실패)';
+      }
+    });
+    return { met: any ? met.some(Boolean) : met.every(Boolean), each: met, values, readers: rs };
+  };
+  // Poll every ~10 ms inside the renderer (no CDP round trips) for up to maxMs.
+  M.waitUntil = async function (until, opts) {
+    opts = opts || {};
+    const maxMs = Math.max(0, Math.min(Number(opts.maxMs) || 10000, 55000));
+    const t0 = Date.now();
+    let r = M.checkUntil(until, opts.any);
+    const watchesEngine = r.readers.some((x) => x.isEngine);
+    while (!r.met && Date.now() - t0 < maxMs) {
+      if (!watchesEngine && Entry.engine.state === 'stop') return { met: false, ms: Date.now() - t0, values: r.values, stopped: true };
+      await sleep(10);
+      r = M.checkUntil(until, opts.any);
+    }
+    return { met: r.met, ms: Date.now() - t0, values: r.values };
+  };
+
+  // record which objects' scripts each input / event started
+  M.probeStart = function () {
+    const H = M.installHooks();
+    H.probe = [];
+    H.step = 0;
+    return true;
+  };
+  M.probeStep = function (i) {
+    hooks().step = i;
+    return true;
+  };
+  M.probeStop = function () {
+    const H = hooks();
+    const rec = H.probe || [];
+    H.probe = null;
+    const bySteps = {};
+    rec.forEach((r) => {
+      const s = (bySteps[r.step] = bySteps[r.step] || {});
+      let v = r.value;
+      if (r.event === 'when_message_cast') v = (vc().messages_.find((m) => m.id === v) || {}).name || v;
+      const key = r.event + (v !== undefined && r.event !== 'keyPress' ? ':' + v : '');
+      const e = (s[key] = s[key] || {});
+      const who = r.object + (r.clone ? '(복제본)' : '');
+      e[who] = (e[who] || 0) + r.n;
+    });
+    return bySteps;
+  };
+  // let key events reach Entry: it ignores keys while a text box / editor has the focus
+  M.releaseFocus = function () {
+    const a = document.activeElement;
+    if (!a || a === document.body) return null;
+    const t = String(a.type || '').toLowerCase();
+    const isText = a.tagName === 'TEXTAREA' || (a.tagName === 'INPUT' && ['text', 'number', 'search', 'textarea', ''].includes(t)) || a.isContentEditable;
+    if (!isText) return null;
+    try {
+      if (Entry.stage.inputField && Entry.stage.inputField._isHidden === false) return null; // answering an ask block
+    } catch (e) {}
+    a.blur();
+    return a.tagName.toLowerCase() + (a.className && typeof a.className === 'string' ? '.' + a.className.split(' ')[0] : '');
+  };
+  M.fireSignal = function (name) {
+    if (Entry.engine.state !== 'run') fail('실행 중이 아닙니다. entry_run start 뒤에 보내세요.');
+    const m = vc().messages_.find((x) => x.name === name || x.id === name);
+    if (!m) fail(`신호 "${name}"가 없습니다. 있는 신호: ${vc().messages_.map((x) => x.name).join(', ')}`);
+    Entry.engine.raiseMessage(m.id);
+    return { signal: m.name };
+  };
+  M.fireObjectClick = async function (ref, holdMs) {
+    if (Entry.engine.state !== 'run') fail('실행 중이 아닙니다. entry_run start 뒤에 보내세요.');
+    const o = M.findObject(ref);
+    if (Entry.scene.selectedScene !== o.scene) fail(`"${o.name}"는 지금 장면(${Entry.scene.selectedScene.name})에 없습니다.`);
+    Entry.engine.fireEventOnEntity('when_object_click', o.entity);
+    await sleep(Math.max(16, Math.min(Number(holdMs) || 60, 5000)));
+    Entry.engine.fireEventOnEntity('when_object_click_canceled', o.entity);
+    return { object: o.name };
+  };
+
+  // N stage frames at a fixed interval drawn into one sheet (motion, flicker and transitions in one image)
+  M.captureFrames = async function (opts) {
+    opts = opts || {};
+    const c = document.getElementById('entryCanvas') || document.querySelector('canvas#entryCanvas, .entryCanvasWorkspace canvas');
+    if (!c) fail('무대 캔버스를 찾지 못했습니다.');
+    const n = Math.max(2, Math.min(Number(opts.frames) || 8, 60));
+    const interval = Math.max(16, Number(opts.intervalMs) || 100);
+    // columns: the fewest empty cells among sqrt(n)..sqrt(n)+2 (at most 8 wide)
+    let cols = Number(opts.columns);
+    if (!cols) {
+      const c0 = Math.ceil(Math.sqrt(n));
+      cols = c0;
+      for (let c = c0; c <= Math.min(c0 + 2, 8, n); c++) if (c * Math.ceil(n / c) - n < cols * Math.ceil(n / cols) - n) cols = c;
+    }
+    cols = Math.max(1, Math.min(cols, n));
+    const cw = Math.max(80, Math.min(Number(opts.cellWidth) || (n > 16 ? 160 : 240), 480));
+    const ch = Math.round((cw * c.height) / c.width);
+    const rows = Math.ceil(n / cols);
+    const sheet = document.createElement('canvas');
+    sheet.width = cols * cw;
+    sheet.height = rows * ch;
+    const g = sheet.getContext('2d');
+    g.fillStyle = '#ffffff';
+    g.fillRect(0, 0, sheet.width, sheet.height);
+    const times = [];
+    const t0 = performance.now();
+    for (let i = 0; i < n; i++) {
+      if (i) {
+        const wait = t0 + i * interval - performance.now();
+        if (wait > 0) await sleep(wait);
+      }
+      M.forceRender();
+      const x = (i % cols) * cw;
+      const y = Math.floor(i / cols) * ch;
+      g.drawImage(c, x, y, cw, ch);
+      const ms = Math.round(performance.now() - t0);
+      times.push(ms);
+      const label = `${i + 1}  ${ms}ms`;
+      g.font = '11px sans-serif';
+      g.fillStyle = 'rgba(0,0,0,0.6)';
+      g.fillRect(x, y, g.measureText(label).width + 8, 15);
+      g.fillStyle = '#ffffff';
+      g.fillText(label, x + 4, y + 11);
+      g.strokeStyle = '#999999';
+      g.strokeRect(x + 0.5, y + 0.5, cw - 1, ch - 1);
+    }
+    return { png: sheet.toDataURL('image/png').split(',')[1], frames: n, intervalMs: interval, times, columns: cols, rows, cell: [cw, ch], engine: Entry.engine.state };
   };
 
   // Force-render the stage and read the canvas pixels directly.
