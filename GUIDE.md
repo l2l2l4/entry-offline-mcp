@@ -19,7 +19,9 @@
 **먼저 확인: 새로 만드는 일인가, 이미 있는 작품을 고치는 일인가?** 고치는 일이면 아래 1~7번의 `entry_project new`부터 다시 하지 말고 이렇게 한다.
 - 열려 있는 작품이 대상이면 그대로 두고, 저장된 파일이면 `entry_project {action:"open", path}`로 연다. `new`는 현재 작품을 버린다(저장 안 하면 사라짐).
 - **바뀐 오브젝트만 고친다.** 위치·크기·레이어·현재 모양은 `entry_update_object`, 코드는 `entry_set_script`(그 오브젝트만 교체, 이어 붙이려면 `mode:"append"`), 모양·소리는 `entry_object_assets`, 변수·리스트는 `entry_data`.
-- 모양 이미지를 바꿀 때: 새 모양을 `add_picture`로 먼저 추가 → `entry_update_object`의 `picture`로 새 모양 선택 → 옛 모양 `remove_picture`(마지막 한 개는 못 지우므로 순서가 중요).
+- 모양·소리 파일을 바꿀 때는 **지웠다 다시 넣지 말고** `entry_object_assets {action:"replace_picture"|"replace_sound", object, name, files:[새파일]}`(여러 개는 `replacements:[{name, file}]`)를 쓴다. id와 이름이 그대로라 그 모양·소리를 쓰는 블록이 끊기지 않고, 다시 열지 않아도 화면에 바로 반영된다. 지우고 다시 넣으면 id가 바뀌어 블록이 아무것도 가리키지 않게 된다(오류도 안 남). 끊긴 참조는 `{action:"check_refs"}`(object 생략 = 작품 전체)로 찾는다.
+- 다른 장면에 있는 오브젝트도 그대로 고치면 된다(모양·소리 추가/삭제/교체, 현재 모양, 레이어). MCP가 그 장면으로 잠깐 바꿔 작업하고 원래 장면으로 돌아온다.
+- 숫자로 끝나는 모양 이름(`proc2`)은 엔트리가 번호를 다시 매길 수 있다. MCP가 요청한 이름을 되돌려 놓고, 겹쳐서 못 쓰면 결과의 `renamed`로 실제 이름을 알려 준다.
 - 고친 뒤 `entry_run` + `entry_screenshot`으로 해당 부분만 확인하고 `entry_project save`.
 - 처음부터 다시 만들어도 되는 경우: 오브젝트 구성 자체를 크게 바꿀 때, 또는 사용자가 새로 만들자고 했을 때. 그때도 다시 만들기 전에 현재 작품을 먼저 저장해 둔다.
 - 오브젝트가 아주 많거나 이미지가 큰 작품은 엔트리 창이 꺼질 수 있다. 중간중간 저장하고, 대량 작업은 나눠서 한다.
@@ -96,11 +98,11 @@ def when_make_clone():                # 복제본 생성 시
 - 생김새: `show()`, `hide()`, `print("말")`, `print_for_sec("말", 초)`, `clear_print()`, `change_shape("모양이름")`, `change_shape_to("next"|"prev")`, `add_effect("color"|"brightness"|"transparency", n)`, `set_effect(효과, n)`, `clear_effect()`, `add_size(n)`, `set_size(n)`, `flip_vertical()`(좌우), `flip_horizontal()`(상하), `send_layer_to("front"|"forward"|"backward"|"back")`
 - 붓: `stamp()`, `start_drawing()`, `stop_drawing()`, `set_brush_color_to("#ff0000")`, `set_brush_size(n)`, `add_brush_size(n)`, `set_brush_color_to_random()`, `set_brush_transparency(n)`, `clear_drawing()`
 - 글상자: `write_text(값)`, `append_text(값)`, `prepend_text(값)`, `clear_text()`, `contents_of_textbox("self")`
-- 소리: `play_sound("소리이름")`, `play_sound_and_wait("소리")`, `play_sound_for_sec("소리", 초)`, `set_sound_volume(n)`, `stop_sound()`
+- 소리: `play_sound("소리이름")`, `play_sound_and_wait("소리")`, `play_sound_for_sec("소리", 초)`, `set_sound_volume(n)`, `stop_sound()`(모든 소리 멈추기. `stop_sound("thisOnly")` = 이 오브젝트 소리만), `stop_bgm()`(배경음 멈추기)
 - 판단: `is_key_pressed("space")`, `is_mouse_clicked()`, `is_touched("mouse_pointer"|"edge"|"edge_up"|"edge_down"|"edge_left"|"edge_right"|"오브젝트")`, 비교 `== != > < >= <=`, `and or not`
 - 계산: `random.randint(a, b)`(정수. 소수가 필요하면 `random.randint(-100, 100) / 100`), `+ - * / %`, `//`, `Entry.value_of_mouse_pointer("x"|"y")`, `Entry.value_of_object("self"|"오브젝트", "x"|"y"|"size"|"rotation"|"direction"|"shape_number"|"shape_name")`, `Entry.value_of_distance_to("오브젝트"|"mouse_pointer")`, `Entry.value_of_timer()`, `Entry.timer("start"|"stop"|"reset")`, `Entry.timer_view("show"|"hide")`, `Entry.value_of_current_time("year"|"month"|"day"|"hour"|"minute"|"second")`
 - 수학: `math.sin/cos/tan/asin/acos/atan(x)`(**도(degree) 단위**), `math.sqrt`, `math.fabs`(절댓값), `math.floor`, `math.ceil`, `math.round`, `math.log10`, `math.log`, `x ** 2`(제곱). **exp·임의 거듭제곱은 없다** → 예: 시그모이드 대신 softsign `x / (1 + math.fabs(x))`.
-- 문자: `len(문자열)`, `"점수: " + 점수`(숫자와 합치기 가능), `s[i]`, `s[a:b]`, `s.find(x)`, `s.replace(a, b)`, `s.upper()`
+- 문자: `len(문자열)`, `"점수: " + 점수`(숫자와 합치기 가능), `s[i]`, `s[a:b]`, `s.find(x)`(**1부터 센 위치, 없으면 0**), `s.replace(a, b)`, `s.upper()`
 - 자료: `변수 = 값`, `변수 += 값`, `Entry.input("질문")` + `Entry.answer()`, `Entry.answer_view("show"|"hide")`, `Entry.show_variable("변수명")`, `Entry.hide_variable("변수명")`, 리스트 `목록.append(x)`, `목록.pop(i)`, `목록.insert(i, x)`, `목록[i] = x`, `목록[i]`, `len(목록)`, `x in 목록`, `Entry.show_list("목록명")`
 - 장면/신호: `Entry.send_signal("신호")`, `Entry.send_signal_wait("신호")`, `Entry.start_scene("장면")`, `Entry.start_scene_of("next"|"prev")`
 
@@ -117,6 +119,20 @@ def when_make_clone():                # 복제본 생성 시
   예: 원본이 `self.번호 = k` 후 `Entry.make_clone_of("self")` → 복제본은 그 값을 복사해 가짐 → `def when_make_clone():` 안에서 `self.번호`로 자기 번호 사용. 자기 위치는 `Entry.value_of_object("self", "x")`.
 - 변환이 실패하면 아무것도 바뀌지 않고(새로 만든 변수/함수도 되돌림), 오류 메시지에 **사용자 코드 기준 줄 번호**와 해당 줄이 나온다.
 - 모르는 명령은 `entry_block_reference {query:"키워드"}`로 찾으면 python 문법이 함께 나온다. python 문법이 비어 있는 블록은 파이썬으로 쓸 수 없다.
+- 스크립트 때문에 새로 생긴 변수(`self.이름` 포함)는 무대에 보이지 않게 숨기고 결과의 `hiddenNewVariables`로 알려 준다.
+
+#### 파이썬과 다르게 동작하는 것 (MCP가 처리하는 것 / 직접 피해야 하는 것)
+| 쓰는 코드 | 엔트리에서 | MCP |
+|---|---|---|
+| `elif 조건:` | 엔트리 변환기는 지원 안 함 | `else:` + `if`로 자동으로 바꿔 넣음 |
+| `if (a - b) >= 3:` 처럼 괄호로 시작해 중간에 닫히는 조건 | 문법 오류 | 조건 전체를 괄호로 감싸 자동 처리 |
+| `Entry.stop_sound()` | 엔트리는 배경음 멈추기로 바꿈 | 모든 소리 멈추기로 바로잡음. 배경음만 멈추려면 `Entry.stop_bgm()` |
+| `for i in range(n):` 안에서 `i` 사용 | 반복 횟수만 쓰이고 `i`는 값이 없음 | 오류로 막음 → 반복 앞에 `i = 0`, 반복 안 끝에 `i += 1` (`for _ in range(n):`) |
+| `s.find(x)` | 1부터 센 위치, 없으면 0 | warnings로 알림 |
+| `str(x)` | 지원 안 함 | 오류에 대체 방법 안내 (`"점수: " + x`) |
+| `a + b` (둘 다 변수) | 계산 블록. 두 값이 숫자처럼 보이면 숫자로 더함(a="1", b="2" → 3), 아니면 이어 붙임 | — |
+| `"" + a + b` | 첫 `+`만 글자 합치기, 다음 `+`는 위와 같은 계산 블록 | warnings로 알림. 이어 붙이려면 `a + "_" + b`처럼 사이에 글자를 넣거나 blocks의 `combine_something` |
+| `"sc_" + n` | 따옴표 문자열이 한쪽에 있으면 글자 합치기 | — |
 
 ## 5. 블록 JSON(compact)으로 작성
 `entry_set_script {object, blocks:[[스레드1 블록들], [스레드2 블록들]]}`. 각 스레드의 첫 블록은 보통 이벤트 블록.
@@ -166,7 +182,9 @@ def when_make_clone():                # 복제본 생성 시
 - 배경·기계 테두리 같은 그래픽은 직접 그린 큰 PNG(예: 960×540)를 `props:{scale:0.5}`로 넣으면 선명하다. 화면 위 반사·주사선 같은 효과는 투명 PNG를 그림 오브젝트보다 앞 레이어에 둔다.
 
 ### 소리
-- 직접 만든 소리 파일(mp3 권장)을 `sounds\`에 두고 `entry_object_assets {object, action:"add_sound", files:["삐.mp3"]}`로 추가 → 소리 이름은 파일 이름(확장자 제외).
+- 직접 만든 소리 파일을 `sounds\`에 두고 `entry_object_assets {object, action:"add_sound", files:["삐.mp3"]}`로 추가 → 소리 이름은 파일 이름(확장자 제외).
+- **엔트리 웹에 올리면 wav 소리는 안 날 수 있다.** 그래서 `add_sound`/`replace_sound`는 mp3가 아닌 파일을 자동으로 mp3로 바꿔 넣는다(엔트리 앱에 들어 있는 ffmpeg 사용, 원본 그대로 넣으려면 `keep_original:true`). 이미 들어간 wav는 `{action:"convert_sounds"}`(object 생략 = 작품 전체)로 id·이름을 유지한 채 바꾼다. 저장 결과의 `webWarnings`도 확인.
+- 같은 소리는 동시에 하나만 재생된다. 앞 재생이 끝나기 전에 다시 틀면 그 재생이 통째로 빠질 수 있다 → 겹쳐 틀 소리는 같은 파일을 두 개(A/B)로 넣어 번갈아 쓰고, 반복 간격은 소리 길이 + 0.2초 정도로 잡는다.
 - 재생: `Entry.play_sound("이름")`, 길이 지정 `Entry.play_sound_for_sec("이름", 초)`(기다리지 않음), `Entry.play_sound_and_wait("이름")`.
 - 효과음은 짧은 파형을 코드로 만들어 mp3로 바꾸면 된다(예: 사각파 = 옛 게임기 삐 소리).
 - `clear_drawing()`은 **그 오브젝트가 그린 것만** 지운다. 갱신 주기가 다른 그림(예: 배경 격자 / 매 프레임 바뀌는 그림)은 오브젝트를 나눠서 그린다. 숨긴 오브젝트도 붓은 그려진다.
@@ -205,6 +223,26 @@ def when_make_clone():                # 복제본 생성 시
 - 상태의 `clones`(복제본 수), `saying`(말풍선), `picture`, `visible`, 변수·리스트 값으로 로직 검증.
 - 무대 스크린샷은 캡처 직전에 무대를 강제로 다시 그려서 찍으므로, 엔트리 창이 가려져 있거나 최소화돼 있어도 현재 상태가 찍힌다. 그래도 로직은 `entry_runtime_state` 값으로 함께 확인하는 것이 정확하다.
 - 코드 수정/오브젝트 변경 도구는 실행 중이면 자동으로 정지 후 적용한다.
+- `entry_run start`는 편집기에서 어느 장면을 보고 있든 **첫 장면부터** 실행한다(실제 작품을 켠 것과 같음). 특정 장면부터 보려면 `scene:"장면 이름"`, 지금 장면 그대로는 `scene:"current"`.
+- 정지하면 실행 중 바뀐 변수·리스트 값은 실행 전 값으로 돌아간다(`restoredValues`로 알려 줌). 그래도 작품을 연 뒤 값이 바뀐 채 저장하려 하면 저장 결과의 `valuesChanged`로 알려 주니, 테스트 값이면 `restore_values:true`로 다시 저장한다. `entry_data`로 직접 바꾼 값은 의도한 값으로 본다.
+- 긴 결과 대신 필요한 값만: `entry_runtime_state {variables:["점수"], lists:["목록"], objects:["주인공"]}`(하나라도 주면 나머지 종류는 빠짐).
+
+## 8-1. 엔진 특성 (도구로 못 고침, 알고 피할 것)
+두 작품(「여우 시집가는 날」, 「메모리 다이브」)을 만들며 반복해서 시간을 쓴 것들이다.
+
+| 특성 | 대응 |
+|---|---|
+| 실행을 시작한 첫 장면에서는 '장면이 시작되었을 때'(`when_start_scene`)가 불리지 않는다. | 첫 장면 준비 코드는 '시작하기 버튼을 클릭했을 때'(`when_start`)에도 건다. |
+| 반복은 한 바퀴에 한 프레임(1/60초)이 걸리고, 기다리기 시간은 프레임 단위로 올림된다. | 많은 칸을 한 번에 처리할 때는 재귀 함수(§7). 정밀한 타이밍은 프레임 수나 타이머로 센다. |
+| '신호 보내고 기다리기'는 그 신호를 받는 **모든** 스크립트가 끝날 때까지 기다린다. | 기다리는 신호를 받는 쪽에 무한 반복이나 긴 대기를 넣지 않는다. |
+| '다시 시작하기'가 조건 블록 안에 있어도 그 뒤 블록이 계속 실행될 수 있다. | 다시 시작한 뒤에 실행되면 안 되는 블록은 `stop_code`로 끊는다. |
+| 밝기·색깔 효과를 준 오브젝트는 모양을 바꿀 때마다 깜박인다. | 모양이 바뀌는 오브젝트에는 효과를 쓰지 않고, 준비 코드에서 `clear_effect()`. |
+| 같은 프레임에 모양을 두 번 바꾸면 앞의 것이 남을 수 있다. | 모양 바꾸기 사이에 한 프레임을 둔다. |
+| 복제본은 원본 뒤에 그려진다. | 앞에 보여야 하면 복제본에서 `send_layer_to("front")`. |
+| 화면을 덮는 페이드가 대사 상자보다 앞 레이어면, 덮인 동안 나온 대사는 안 보인다. | 덮개·대사 상자 레이어 순서를 정해 두고, 대사는 페이드를 연 뒤에. |
+| 1픽셀 선은 그림을 줄일 때 사라진다. | 선은 2픽셀 이상. 크게 줄일 그림은 그 크기에 맞춘 그림을 따로 만든다. |
+| 화면을 흔들면 배경 가장자리에 빈 줄이 보인다. | 흔드는 동안 배경을 조금 키웠다가 되돌린다. |
+| 글상자는 크기 배율 1.5로 만들어진다. | 만든 뒤 `entry_update_object`로 크기를 맞춘다. |
 
 ## 9. 고품질 작품 체크리스트
 **새 작품을 만들거나 연출을 다듬을 때는 `entry_guide {topic:"style"}`(사람처럼 만들기 지침)도 읽는다.** 특히 움직임·크기·투명도를 바꾸는 반복문에는 `wait_for_sec`를 넣지 않는다(한 바퀴가 이미 1/60초라서, 넣으면 끊겨 보인다).
@@ -231,8 +269,10 @@ def when_make_clone():                # 복제본 생성 시
 - `entry_set_coding_mode {mode:"python"}`은 이런 작품이면 전환을 거부한다. 함수가 있는 작품은 블록 모드를 유지하고, 코드는 `entry_set_script {python}`으로 넣을 것(이 경로는 안전함).
 
 ## 10. 기타 도구
-- `entry_get_project {scripts:"python"|"blocks"}`: 전체 구조 + 코드 / `entry_get_script`: 오브젝트 코드 읽기
+- `entry_status`: 기본은 장면별 오브젝트 이름과 개수만. 변수·리스트·신호·함수는 `include:["variables","lists"]`처럼 필요한 것만(`"all"` = 전부), `scene`으로 한 장면만.
+- `entry_get_project {scripts:"python"|"blocks"}`: 전체 구조 + 코드 / `entry_get_script`: 오브젝트 코드 읽기. 긴 코드는 `thread`(번호 또는 `[시작, 끝]`), `event`(블록 타입 또는 신호 이름), `search`(글자)로 일부만 읽고, 잘리면 결과의 `nextOffset`을 `offset`으로 주어 이어 읽는다(`max_chars` 기본 40000).
 - `entry_set_coding_mode`: 엔트리 화면을 블록/파이썬 편집 화면으로 전환(표시만 바뀜)
-- `entry_scene`, `entry_object_op`(삭제/복제/선택), `entry_object_assets`(모양/소리 추가·삭제·이름변경)
+- `entry_scene`, `entry_object_op`(삭제/복제/선택), `entry_object_assets`(모양/소리 추가·삭제·이름변경·제자리 교체 `replace_picture`/`replace_sound`, wav→mp3 `convert_sounds`, 끊긴 참조 검사 `check_refs`)
+- `entry_project save`: 저장 뒤 .ent를 다시 읽어 `verify`(빠진 파일, 끊긴 블록 참조, 장면·오브젝트·모양·소리 수, 리스트, 안 쓰는 파일)를 돌려준다. `verify.ok`가 false면 내용을 확인할 것. 교체를 거듭한 작품은 `prune:true`로 저장하면 안 쓰는 옛 파일을 `backup\`으로 옮긴 뒤 저장해 파일이 작아진다. 저장할 때는 첫 장면을 선택한 상태로 저장한다(`first_scene:false`로 끔).
 - `entry_project export_json/import_json`: 원본 project JSON 직접 편집(고급)
 - `entry_logs`, `entry_eval_js`: 디버깅용 (전역 `Entry`, `window.__entryMcp` 헬퍼)

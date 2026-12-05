@@ -127,8 +127,8 @@ Codex는 `config.toml`에 `command = 'node'`, `args = ['<받은 폴더>\src\inde
 | 분류 | 도구 |
 |---|---|
 | 시작/상태 | `entry_guide`, `entry_launch`, `entry_status`, `entry_logs` |
-| 작품 | `entry_project`(새로/열기/저장/이름/JSON), `entry_get_project`, `entry_scene` |
-| 오브젝트 | `entry_search_assets`, `entry_preview_assets`, `entry_add_object`, `entry_update_object`, `entry_object_op`, `entry_object_assets` |
+| 작품 | `entry_project`(새로/열기/저장(검증·안 쓰는 파일 정리)/이름/JSON), `entry_get_project`, `entry_scene` |
+| 오브젝트 | `entry_search_assets`, `entry_preview_assets`, `entry_add_object`, `entry_update_object`, `entry_object_op`, `entry_object_assets`(모양·소리 추가·삭제·제자리 교체, wav→mp3, 끊긴 참조 검사) |
 | 코드 | `entry_set_script`(파이썬/블록), `entry_get_script`, `entry_define_function`, `entry_data`, `entry_block_reference`, `entry_set_coding_mode` |
 | 실행/검증 | `entry_run`, `entry_input`(키·마우스·대답), `entry_screenshot`, `entry_runtime_state` |
 | 고급 | `entry_eval_js` |
@@ -140,6 +140,7 @@ Codex는 `config.toml`에 `command = 'node'`, `args = ['<받은 폴더>\src\inde
 | `ENTRY_DEBUG_PORT` | `9333` | 원격 디버깅 포트 |
 | `ENTRY_MCP_HOME` | `문서\EntryMCP` | 작업 폴더 |
 | `ENTRY_ASAR` | Windows: 엔트리 폴더의 `resources\app.asar`, macOS: `Entry.app/Contents/Resources/app.asar` | 내장 리소스 DB 위치 |
+| `ENTRY_FFMPEG` | 엔트리 앱에 들어 있는 ffmpeg → PATH의 ffmpeg | 소리를 mp3로 바꿀 때 쓸 ffmpeg 경로 |
 
 예: `claude mcp add -s user entry -e ENTRY_PATH="D:\Entry\Entry.exe" -- cmd /c npx -y entry-offline-mcp`
 
@@ -158,7 +159,7 @@ Codex는 `config.toml`에 `command = 'node'`, `args = ['<받은 폴더>\src\inde
 ```
 AI 에이전트(Claude Code · Codex 등) ⇄ (MCP, stdio) ⇄ entry-offline-mcp ⇄ (Chrome DevTools Protocol) ⇄ 엔트리 오프라인(Electron)
 ```
-- `src/index.js` MCP 도구 · `src/cdp.js` DevTools 연결 · `src/bridge.js` 엔트리 안에 주입되는 헬퍼 · `src/assets.js` 내장 리소스 검색 · `src/launcher.js` 실행
+- `src/index.js` MCP 도구 · `src/cdp.js` DevTools 연결 · `src/bridge.js` 엔트리 안에 주입되는 헬퍼 · `src/assets.js` 내장 리소스 검색 · `src/launcher.js` 실행 · `src/entfile.js` .ent 파일 검사·정리 · `src/audio.js` mp3 변환
 
 엔트리 내부 API를 사용하므로 엔트리 버전이 바뀌면 일부 기능이 동작하지 않을 수 있습니다.
 엔트리 프로그램/리소스는 포함하지 않으며, 사용자 PC에 설치된 엔트리를 그대로 사용합니다.

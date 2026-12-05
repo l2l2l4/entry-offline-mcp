@@ -52,6 +52,84 @@ const check = (name, fn) => Promise.resolve().then(fn).then(() => { results.push
     assert.strictEqual(typeof running, 'boolean');
   });
 
+  await check('.ent reader: finds missing / unused / non-mp3 files; prune moves only unused files', () => {
+    const zlib = require('zlib');
+    const { inspectEnt, pruneTemp } = require('../src/entfile');
+    // minimal ustar writer
+    const tarEntry = (name, data) => {
+      const h = Buffer.alloc(512);
+      h.write(name, 0, 100, 'utf8');
+      h.write('0000644\0', 100);
+      h.write('0000000\0', 108);
+      h.write('0000000\0', 116);
+      h.write(data.length.toString(8).padStart(11, '0') + '\0', 124);
+      h.write('00000000000\0', 136);
+      h.write('        ', 148);
+      h.write('0', 156);
+      h.write('ustar\0', 257);
+      h.write('00', 263);
+      let sum = 0;
+      for (const b of h) sum += b;
+      h.write(sum.toString(8).padStart(6, '0') + '\0 ', 148);
+      return Buffer.concat([h, data, Buffer.alloc((512 - (data.length % 512)) % 512)]);
+    };
+    const project = {
+      objects: [{ name: 'o', sprite: { pictures: [{ name: 'p', fileurl: 'temp/aa/bb/image/pic.png' }], sounds: [{ name: 's', ext: '.wav', fileurl: 'temp/aa/bb/sound/snd.wav' }] } }],
+      scenes: [{}],
+      variables: [{ name: 'L', variableType: 'list' }, { name: 'v', variableType: 'variable' }],
+      messages: [],
+      functions: [],
+    };
+    const tar = Buffer.concat([tarEntry('temp/project.json', Buffer.from(JSON.stringify(project))), tarEntry('temp/aa/bb/image/pic.png', Buffer.from('png')), tarEntry('temp/aa/bb/image/old.png', Buffer.from('old')), Buffer.alloc(1024)]);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'entry-ent-'));
+    const file = path.join(dir, 'x.ent');
+    fs.writeFileSync(file, zlib.gzipSync(tar));
+    const r = inspectEnt(file);
+    assert.strictEqual(r.pictures, 1);
+    assert.strictEqual(r.sounds, 1);
+    assert.deepStrictEqual(r.missingFiles.map((m) => m.file), ['temp/aa/bb/sound/snd.wav']);
+    assert.strictEqual(r.unusedFiles, 1);
+    assert.strictEqual(r.nonMp3Sounds.length, 1);
+    assert.deepStrictEqual(r.listNames, ['L']);
+    // prune: temp/<xx>/<yy>/image/* not in keep → backup
+    const temp = path.join(dir, 'temp');
+    fs.mkdirSync(path.join(temp, 'aa', 'bb', 'image'), { recursive: true });
+    fs.writeFileSync(path.join(temp, 'aa', 'bb', 'image', 'pic.png'), 'a');
+    fs.writeFileSync(path.join(temp, 'aa', 'bb', 'image', 'old.png'), 'b');
+    fs.writeFileSync(path.join(temp, 'project.json'), '{}');
+    const pr = pruneTemp(temp, ['pic'], path.join(dir, 'backup'));
+    assert.strictEqual(pr.moved, 1);
+    assert.ok(fs.existsSync(path.join(temp, 'aa', 'bb', 'image', 'pic.png')));
+    assert.ok(!fs.existsSync(path.join(temp, 'aa', 'bb', 'image', 'old.png')));
+    assert.ok(fs.existsSync(path.join(dir, 'backup', 'aa', 'bb', 'image', 'old.png')));
+    assert.ok(fs.existsSync(path.join(temp, 'project.json')));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await check('python preprocessing: whole-condition parens, elif → else/if', () => {
+    const vm = require('vm');
+    const ctx = { window: {}, console };
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'src', 'bridge.js'), 'utf8'), ctx);
+    const M = ctx.window.__entryMcp;
+    assert.strictEqual(M.wrapCondition('    if (a - b) >= 3:'), '    if ((a - b) >= 3):');
+    assert.strictEqual(M.wrapCondition('while (u == 1) or (w == 0):'), 'while ((u == 1) or (w == 0)):');
+    assert.strictEqual(M.wrapCondition('if ((a - b) >= 3):'), 'if ((a - b) >= 3):');
+    assert.strictEqual(M.wrapCondition('if (s == "a:b"): # (x'), 'if (s == "a:b"): # (x');
+    assert.strictEqual(M.wrapCondition('if a > (b):'), 'if a > (b):');
+    const r = M.expandElif(['if a:', '    x()', 'elif (b % 2) == 1:', '    y()', 'else:', '    z()', 'w()']);
+    assert.deepStrictEqual(Array.from(r.lines), ['if a:', '    x()', 'else:', '    if (b % 2) == 1:', '        y()', '    else:', '        z()', 'w()']);
+    assert.deepStrictEqual(Array.from(r.map), [0, 1, 2, 2, 3, 4, 5, 6]);
+  });
+
+  await check('mp3 converter lookup does not crash', () => {
+    const a = require('../src/audio');
+    const ff = a.findFfmpeg();
+    assert.ok(ff === null || typeof ff === 'string');
+    assert.ok(a.isMp3('x.MP3') && !a.isMp3('x.wav'));
+    console.log('     ffmpeg:', ff || '(none)');
+  });
+
   const [cmd, ...args] = process.argv.length > 2 ? process.argv.slice(2) : ['node', path.join(__dirname, '..', 'src', 'index.js')];
   let client;
   await check(`MCP server starts (${cmd} ${args.join(' ').slice(0, 80)})`, async () => {

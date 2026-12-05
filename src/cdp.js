@@ -125,6 +125,11 @@ class CdpClient {
 
   // Call window.__entryMcp[fn](...args) and unwrap {ok, result|error}
   async call(fn, ...args) {
+    return this.callT(120000, fn, ...args);
+  }
+
+  // same as call() with an explicit time limit (opening / saving a big project takes longer)
+  async callT(timeoutMs, fn, ...args) {
     await this.connect();
     const ready = await this.evaluate('!!(window.__entryMcp && window.__entryMcp.VERSION)');
     const ver = await this.evaluate('window.__entryMcp ? window.__entryMcp.VERSION : 0');
@@ -134,7 +139,7 @@ class CdpClient {
       await this.injectBridge();
     }
     const expr = `window.__entryMcp.call(${JSON.stringify(fn)}, ${JSON.stringify(args)})`;
-    const r = await this.evaluate(expr, { timeoutMs: 120000 });
+    const r = await this.evaluate(expr, { timeoutMs });
     if (!r) throw new Error('bridge returned nothing');
     if (!r.ok) {
       const e = new Error(r.error);
