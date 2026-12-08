@@ -132,11 +132,16 @@ function openInBrowser(url) {
 function installExtensionFolder() {
   let updated = false;
   try {
-    const cur = fs.existsSync(path.join(EXT_HOME, 'manifest.json')) ? JSON.parse(fs.readFileSync(path.join(EXT_HOME, 'manifest.json'), 'utf8')).version : null;
-    if (cur !== EXTENSION_VERSION || !fs.existsSync(path.join(EXT_HOME, 'background.js'))) {
-      fs.mkdirSync(EXT_HOME, { recursive: true });
-      for (const f of fs.readdirSync(EXTENSION_DIR)) fs.copyFileSync(path.join(EXTENSION_DIR, f), path.join(EXT_HOME, f));
-      updated = cur !== null;
+    // compare contents, not just the version: files can change within one version while developing
+    const existed = fs.existsSync(path.join(EXT_HOME, 'manifest.json'));
+    fs.mkdirSync(EXT_HOME, { recursive: true });
+    for (const f of fs.readdirSync(EXTENSION_DIR)) {
+      const src = fs.readFileSync(path.join(EXTENSION_DIR, f));
+      const dst = path.join(EXT_HOME, f);
+      if (!fs.existsSync(dst) || !src.equals(fs.readFileSync(dst))) {
+        fs.writeFileSync(dst, src);
+        if (existed) updated = true;
+      }
     }
   } catch (e) {
     return { dir: EXTENSION_DIR, error: e.message };
@@ -377,6 +382,8 @@ function batchTool(server, name, description, schema, batchKey, one) {
   tool(server, name, description, loose, async (args) => {
     const list = args[batchKey];
     if (Array.isArray(list) && list.length) {
+      // not connected: one error for the whole call instead of the same error for every item
+      await ensureConnected();
       const results = [];
       let failed = 0;
       for (let i = 0; i < list.length; i++) {
@@ -504,6 +511,7 @@ const server = new McpServer(
   {
     instructions:
       'Entry(엔트리) 오프라인 앱을 직접 조작해 블록코딩/엔트리파이썬 작품을 만드는 도구입니다. ' +
+      "크롬 확장 'Entry MCP 연결'이 있으면 크롬에 열린 온라인 엔트리(playentry.org) 작업 화면도 같은 도구로 조작합니다(entry_launch target='online'). " +
       '처음에는 entry_guide를 읽고 entry_launch로 앱을 연결하세요. 새 작품을 만들 때의 흐름: entry_project(new) → entry_search_assets/entry_add_object로 오브젝트·배경 배치 → entry_data로 변수/리스트/신호 → ' +
       '(화면이 바뀌는 작품은 한 장면에 몰아넣지 말고 entry_scene add로 시작/게임/결과처럼 장면을 나누세요) → ' +
       'entry_set_script(python 또는 blocks)로 코드 작성 → entry_run + entry_screenshot/entry_runtime_state/entry_input/entry_watch로 실제 실행해 검증 → entry_project(save). ' +
@@ -555,13 +563,34 @@ ${GUIDE_STYLE}`,
 // ---- launch / status
 const ONLINE_NOTES = [
   "저장: entry_project(save)는 사용자 계정으로 엔트리 서버에 저장합니다(사용자가 저장을 원할 때만). .ent 파일 열기/저장(open, save의 path)은 오프라인 전용입니다.",
-  '그림·소리: 엔트리 라이브러리(entry_search_assets → entry_add_object library / entry_object_assets library_ids)만 넣을 수 있습니다. 내 컴퓨터의 파일 올리기(image_paths, files)는 아직 지원하지 않으니, 필요하면 사용자에게 엔트리 화면에서 직접 올려 달라고 하세요.',
+  '그림·소리: 엔트리 라이브러리(entry_search_assets → entry_add_object library / entry_object_assets library_ids)를 쓸 수 있고, 내 컴퓨터 그림(png·jpg·bmp·svg, 5MB 이하)은 image_paths / files로 주면 엔트리 서버에 올려서 넣습니다. 소리 파일(add_sound / replace_sound의 files)은 mp3로 바꿔서 올립니다(10MB 이하). 엔트리 서버의 검사에서 거부된 파일(rejected)은 다시 올리지 마세요. 작품에 이미 있는 소리의 mp3 변환(convert_sounds)은 아직 안 됩니다.',
   '엔트리 탭이 다른 탭에 가려지거나 창이 최소화되면 크롬이 실행을 멈추거나 느리게 합니다. 실행·입력 테스트 중에는 엔트리 탭을 앞에 띄워 두라고 사용자에게 알려 주세요.',
   '작품 공유·게시·댓글 같은 계정 활동은 하지 마세요.',
 ];
 
 const NO_UPLOAD_ONLINE =
-  '온라인 엔트리에서는 내 컴퓨터의 그림·소리 파일을 올리는 기능(파일 추가·교체·mp3 변환)을 아직 지원하지 않습니다. 엔트리 라이브러리(entry_search_assets → library / library_ids)를 쓰거나, 사용자에게 엔트리 화면에서 직접 올려 달라고 하세요.';
+  '온라인 엔트리에서는 작품에 이미 들어 있는 소리를 mp3로 바꾸는 convert_sounds를 아직 지원하지 않습니다. 새 소리 파일은 add_sound / replace_sound의 files로 주면 mp3로 바꿔서 올립니다.';
+
+// online: local picture files go to the page as base64 and the page uploads them to playentry.org
+const UPLOAD_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.bmp': 'image/bmp', '.svg': 'image/svg+xml' };
+function uploadImages(absPaths) {
+  return absPaths.map((f) => {
+    const type = UPLOAD_TYPES[path.extname(f).toLowerCase()];
+    if (!type) throw new Error(`온라인 엔트리에는 png·jpg·bmp·svg 그림만 올릴 수 있습니다: ${f}`);
+    const size = fs.statSync(f).size;
+    if (size > 5 * 1024 * 1024) throw new Error(`5MB가 넘는 그림은 온라인 엔트리에 올릴 수 없습니다: ${f} (${(size / 1048576).toFixed(1)}MB)`);
+    return { name: path.basename(f, path.extname(f)), type, base64: fs.readFileSync(f).toString('base64') };
+  });
+}
+// sounds: mp3 only (callers convert other formats with audio.toTempMp3 first), 10MB at most
+function uploadSounds(absPaths) {
+  return absPaths.map((f) => {
+    if (!audio.isMp3(f)) throw new Error(`온라인 엔트리에는 mp3 소리만 올릴 수 있습니다: ${f}`);
+    const size = fs.statSync(f).size;
+    if (size > 10 * 1024 * 1024) throw new Error(`10MB가 넘는 소리는 온라인 엔트리에 올릴 수 없습니다: ${f} (${(size / 1048576).toFixed(1)}MB)`);
+    return { name: path.basename(f, path.extname(f)), type: 'audio/mpeg', base64: fs.readFileSync(f).toString('base64') };
+  });
+}
 
 async function onlineVisibility() {
   if (!isOnline()) return null;
@@ -614,6 +643,8 @@ async function launchOnline(url, openSetup, recovery = 'ask') {
   const st = await onlineCdp.status();
   if (st.version !== EXTENSION_VERSION) {
     notes.push(`확장 프로그램 버전(${st.version})이 MCP 서버(${EXTENSION_VERSION})와 다릅니다. chrome://extensions에서 'Entry MCP 연결'의 새로고침(↻) 버튼을 눌러 달라고 사용자에게 알려 주세요${ext.updated ? ' (확장 폴더는 새 버전으로 바꿔 두었습니다)' : ''}.`);
+  } else if (ext.updated) {
+    notes.push("확장 폴더의 파일을 새것으로 바꿔 두었습니다. chrome://extensions에서 'Entry MCP 연결'의 새로고침(↻) 버튼을 눌러 달라고 사용자에게 알려 주세요.");
   }
   if (!st.enabled) {
     return text({ mode: 'online', connected: true, ready: false, message: '확장 프로그램에서 AI 조작이 꺼져 있습니다. 크롬 오른쪽 위 Entry MCP 아이콘을 눌러 "AI가 엔트리 탭을 조작하도록 허용"을 켜 달라고 사용자에게 요청하세요.', notes });
@@ -959,7 +990,7 @@ batchTool(
   [
     '오브젝트 추가.',
     "source='library': 라이브러리 스프라이트/배경(asset_id 또는 asset_name; entry_search_assets로 찾기). 배경은 자동으로 맨 뒤+잠금.",
-    "source='image': 로컬 이미지 파일(image_paths, png/jpg/svg 등; 여러 장이면 모양 여러 개; 상대경로는 작업폴더/images 기준).",
+    "source='image': 로컬 이미지 파일(image_paths, png/jpg/svg 등; 여러 장이면 모양 여러 개; 상대경로는 작업폴더/images 기준). 온라인 엔트리에서는 엔트리 서버에 올려서 넣습니다(png·jpg·bmp·svg, 5MB 이하).",
     "source='textbox': 글상자(text, props로 fontSize/color/bgColor 등).",
     "source='empty': 빈 오브젝트(붓 그리기용 등).",
     'props로 위치/크기/이름 등을 바로 지정. scene을 주면 그 장면에 추가(없으면 현재 장면).',
@@ -987,12 +1018,12 @@ batchTool(
       return await bridge('addLibrarySprite', sp, p, scene);
     }
     if (source === 'image') {
-      if (isOnline()) throw new Error(NO_UPLOAD_ONLINE);
       if (!image_paths || !image_paths.length) throw new Error('image_paths가 필요합니다.');
       const abs = image_paths.map((x) => findInput(x, ['images', 'home']));
       abs.forEach((x) => {
         if (!fs.existsSync(x)) throw new Error('파일 없음: ' + x);
       });
+      if (isOnline()) return await bridge('addPictureObject', uploadImages(abs), name, p, scene);
       return await bridge('addImageObject', abs, name, p, scene);
     }
     if (source === 'textbox') {
@@ -1034,6 +1065,7 @@ tool(
     "add_sound: library_ids(kind=sound의 id) 또는 files(소리 파일 경로; 상대경로는 작업폴더/sounds 기준). mp3가 아닌 파일(wav 등)은 엔트리 웹에서 소리가 안 날 수 있어 mp3로 바꿔 넣습니다(keep_original=true면 그대로).",
     'remove_picture / remove_sound / rename_picture / rename_sound: name(현재 이름) [+ new_name].',
     "replace_picture / replace_sound: 이름(name)으로 찾은 모양/소리의 파일만 바꿉니다(files[0]). ID와 이름이 그대로라 블록 연결이 끊기지 않습니다. 여러 개는 replacements=[{name, file}]. 그림 크기·썸네일·소리 길이도 갱신됩니다. 지우고 다시 넣으면 ID가 바뀌어 그 모양/소리를 가리키던 블록이 끊기니 파일 교체에는 이것을 쓰세요.",
+    "온라인 엔트리: 그림 파일(add_picture files, replace_picture)은 엔트리 서버에 올려서 넣고(png·jpg·bmp·svg, 5MB 이하), 소리 파일(add_sound files, replace_sound)은 mp3로 바꿔 올립니다(10MB 이하). convert_sounds는 아직 안 됩니다.",
     "convert_sounds: mp3가 아닌 소리를 ID를 유지한 채 mp3로 바꿉니다(object 생략 시 작품 전체).",
     "check_refs: 없는 모양·소리·변수·리스트·신호·장면·오브젝트·함수를 가리키는 블록 목록(object 생략 시 작품 전체).",
   ].join('\n'),
@@ -1049,7 +1081,8 @@ tool(
   },
   async ({ object, action, library_ids = [], files = [], name, new_name, replacements, keep_original }) => {
     if (action === 'check_refs') return text(await bridge('checkRefs', object || null));
-    if (isOnline() && (action === 'convert_sounds' || action === 'replace_picture' || action === 'replace_sound' || files.length || (replacements && replacements.length))) throw new Error(NO_UPLOAD_ONLINE);
+    if (isOnline() && action === 'convert_sounds') throw new Error(NO_UPLOAD_ONLINE);
+    if (isOnline() && keep_original && files.some((f) => !audio.isMp3(f))) throw new Error('온라인 엔트리는 mp3 소리만 받습니다. keep_original 없이 다시 부르면 mp3로 바꿔서 올립니다.');
     if (action === 'convert_sounds') return text(await convertSounds(object));
     if (!object) throw new Error('object가 필요합니다.');
     const isSoundAction = action === 'add_sound' || action === 'replace_sound';
@@ -1072,7 +1105,11 @@ tool(
             }
           }
         }
-        const r = await bridge('replaceAssets', object, isSoundAction ? 'sound' : 'picture', items);
+        const r = !isOnline()
+          ? await bridge('replaceAssets', object, isSoundAction ? 'sound' : 'picture', items)
+          : isSoundAction
+            ? await bridge('replaceAssets', object, 'sound', items.map((it) => ({ ref: it.ref, mp3: uploadSounds([it.file])[0] })))
+            : await bridge('replaceAssets', object, 'picture', items.map((it) => ({ ref: it.ref, image: uploadImages([it.file])[0] })));
         if (temps.length) r.convertedToMp3 = temps.length;
         return text(r);
       } finally {
@@ -1090,6 +1127,7 @@ tool(
         if (!x) throw new Error('그림을 찾을 수 없음: ' + id);
         return x;
       }).flat();
+      if (isOnline()) return text(await bridge('addPictures', object, { library: lib, images: uploadImages(absFiles) }));
       return text(await bridge('addPictures', object, { library: lib, files: absFiles }));
     }
     if (action === 'add_sound') {
@@ -1110,7 +1148,9 @@ tool(
             use.push(mp3);
           }
         }
-        const r = await bridge('addSounds', object, { library: lib, files: use });
+        const r = isOnline()
+          ? await bridge('addSounds', object, { library: lib, mp3: uploadSounds(use) })
+          : await bridge('addSounds', object, { library: lib, files: use });
         if (temps.length) r.convertedToMp3 = temps.map((t) => path.basename(t));
         return text(r);
       } finally {
@@ -1465,6 +1505,8 @@ tool(
     const res = await bridgeT(Math.min(Number(a.duration_ms) || 2000, 30000) + 60000, 'watch', a);
     const logs = cdp.logs.slice(logStart).filter((l) => /error|exception/i.test(l.level));
     if (logs.length) res.logs = logs.slice(-10).map((l) => `[${l.level}] ${l.text}`.slice(0, 300));
+    const vis = await onlineVisibility();
+    if (vis) res.warning = vis;
     return text(res);
   }
 );

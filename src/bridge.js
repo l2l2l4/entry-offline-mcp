@@ -3,7 +3,7 @@
 // It defines window.__entryMcp, a helper layer on top of the Entry (entryjs) runtime.
 // It must be plain browser JS (no require / import).
 (function () {
-  const VERSION = 43;
+  const VERSION = 45;
   if (window.__entryMcp && window.__entryMcp.VERSION === VERSION) return;
 
   const M = { VERSION };
@@ -790,7 +790,7 @@
     for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
     return d[a.length][b.length];
   }
-  function commandHint(line, masked) {
+  function commandHint(line, masked, raw) {
     let out = '';
     const cmds = entryPyCommands();
     (line.match(/\bEntry\.([A-Za-z_]\w*)\s*\(/g) || []).forEach((call) => {
@@ -803,14 +803,21 @@
         .slice(0, 3)
         .map(([c]) => c);
       if (PY_SYNONYMS[name] && !near.includes(PY_SYNONYMS[name])) near.unshift(PY_SYNONYMS[name]);
-      out += `\n도움말: Entry.${name}는 없는 명령입니다.` + (near.length ? ` 비슷한 명령: ${near.map((c) => 'Entry.' + c + '()').join(', ')}` : '') + ' (entry_block_reference {query:"키워드"}로 찾을 수 있습니다)';
+      // Entry.set_variable("점수", 0) and the like: Entry Python has no variable commands, variables are plain names
+      if (/variable|^var_|_var$/i.test(name)) {
+        // `line` has its strings masked out, so read the name from the raw line
+        const v = ((String(raw || '').match(new RegExp('Entry\\.' + name + '\\s*\\(\\s*["\']([^"\']+)["\']')) || [])[1] || '').trim() || '점수';
+        out += `\n도움말: Entry.${name}는 없는 명령입니다. 엔트리파이썬에서 변수는 명령 없이 이름 그대로 씁니다: ${v} = 0, ${v} += 1, Entry.print(${v}). 변수는 먼저 만들어 두세요(entry_data 또는 __entryMcp.dataOp).`;
+        return;
+      }
+      out += `\n도움말: Entry.${name}는 없는 명령입니다.` + (near.length ? ` 비슷한 명령: ${near.map((c) => 'Entry.' + c + '()').join(', ')}` : '') + ' (entry_block_reference {query:"키워드"} 또는 __entryMcp.blockReference({query:"키워드"})로 찾을 수 있습니다)';
     });
     const BUILTIN = new Set(['len', 'range', 'int', 'float', 'str', 'abs', 'print', 'if', 'while', 'for', 'and', 'or', 'not', 'in', 'def', 'return']);
     (line.match(/(^|[^\w.])([\p{L}_][\p{L}\p{N}_]*)\s*\(/gu) || []).forEach((m) => {
       const name = m.replace(/^[^\p{L}_]*/u, '').replace(/\s*\($/, '');
       if (BUILTIN.has(name) || /^when_/.test(name)) return;
       const defined = new RegExp('(^|\\n)\\s*def\\s+' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\(', 'u').test(masked);
-      if (!defined && !Object.values(vc().functions_).some((f) => funcName(f) === name)) out += `\n도움말: 함수 ${name}()가 없습니다. 이 코드 안에 def ${name}(...):로 정의하거나 entry_define_function으로 먼저 만드세요.`;
+      if (!defined && !Object.values(vc().functions_).some((f) => funcName(f) === name)) out += `\n도움말: 함수 ${name}()가 없습니다. 이 코드 안에 def ${name}(...):로 정의하거나 entry_define_function(또는 __entryMcp.defineFunction)으로 먼저 만드세요.`;
     });
     return out;
   }
@@ -919,7 +926,7 @@
       if (/(^|[^\w.])str\s*\(/.test(masked)) hint += '\n도움말: 엔트리파이썬은 str()을 지원하지 않습니다. "점수: " + 점수 처럼 그냥 +로 이으면 엔트리가 글자로 이어 붙입니다.';
       if (line !== undefined && userLines[line - 1] !== undefined) {
         try {
-          hint += commandHint(maskLine(userLines[line - 1]), masked);
+          hint += commandHint(maskLine(userLines[line - 1]), masked, userLines[line - 1]);
         } catch (x) {}
       }
       fail('파이썬 변환 오류' + (line !== undefined ? ` (line ${line})` : '') + ': ' + msg + (line !== undefined && userLines[line - 1] !== undefined ? '\n> ' + userLines[line - 1] : '') + hint);
@@ -1619,6 +1626,148 @@
     return M.addObjectModel(model, props, scene);
   };
 
+  // ---------------------------------------------------------------- online upload (playentry.org)
+  // The same requests as Entry's own "파일 올리기" tabs (entry-tool popup): POST /rest/picture/upload or
+  // /rest/sound/upload with FormData type=user + uploadFile0..9. Entry's server checks every image and leaves
+  // out the ones it rejects: those are reported, never retried. A source is {svg} (pictures), {dataUrl},
+  // {base64, type|name}, {url} (same-site or CORS-enabled only), a Blob/File, or a string (svg markup / data: url
+  // / url), with an optional name.
+  const UPLOAD = {
+    picture: { label: '그림', types: { png: 'image/png', jpg: 'image/jpeg', bmp: 'image/bmp', svg: 'image/svg+xml' }, maxMB: 5, list: 'png·jpg·bmp·svg' },
+    sound: { label: '소리', types: { mp3: 'audio/mpeg' }, maxMB: 10, list: 'mp3' },
+  };
+  const TYPE_ALIAS = { 'image/jpg': 'image/jpeg', 'image/pjpeg': 'image/jpeg', 'audio/mp3': 'audio/mpeg', 'audio/mpeg3': 'audio/mpeg', 'audio/x-mpeg-3': 'audio/mpeg' };
+  const b64ToBlob = (b64, type) => {
+    const bin = atob(String(b64).replace(/\s+/g, ''));
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    return new Blob([u8], { type });
+  };
+  async function uploadSource(kind, img, i) {
+    const K = UPLOAD[kind];
+    const no = `${K.label} ${i + 1}`;
+    const forms = kind === 'picture' ? '{svg}, {dataUrl}, {base64, type}, {url}' : '{base64, name}, {dataUrl}, {url}';
+    if (typeof img === 'string') img = kind === 'picture' && /^\s*(<\?xml[^>]*>\s*)?<svg[\s>]/i.test(img) ? { svg: img } : /^data:/i.test(img) ? { dataUrl: img } : { url: img };
+    if (!img || typeof img !== 'object') fail(`${no}: ${forms} 중 하나로 주세요.`);
+    const extType = (n) => {
+      const e = (/\.([a-z0-9]+)$/i.exec(String(n || '')) || [])[1];
+      return e ? K.types[e.toLowerCase().replace('jpeg', 'jpg')] : undefined;
+    };
+    let blob;
+    if (img instanceof Blob) blob = img;
+    else if (img.svg && kind === 'picture') {
+      let s = String(img.svg).trim();
+      if (!/<svg[^>]*\sxmlns=/i.test(s)) s = s.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+      blob = new Blob([s], { type: 'image/svg+xml' });
+    } else if (img.dataUrl) {
+      const m = /^data:([^;,]+)((?:;[^;,]+)*),([\s\S]*)$/i.exec(String(img.dataUrl));
+      if (!m) fail(`${no}: dataUrl 형식이 아닙니다 (data:...;base64,...).`);
+      blob = /;base64/i.test(m[2]) ? b64ToBlob(m[3], m[1]) : new Blob([decodeURIComponent(m[3])], { type: m[1] });
+    } else if (img.base64) {
+      blob = b64ToBlob(img.base64, img.type || extType(img.name) || Object.values(K.types)[0]);
+    } else if (img.url) {
+      let r;
+      try {
+        r = await fetch(img.url);
+      } catch (e) {
+        fail(`${no}: ${img.url}을 가져오지 못했습니다. 다른 사이트의 파일은 브라우저 보안(CORS) 때문에 못 가져올 때가 많으니 ${kind === 'picture' ? 'svg나 ' : ''}dataUrl로 주세요.`);
+      }
+      if (!r.ok) fail(`${no}: ${img.url}을 가져오지 못했습니다 (HTTP ${r.status}).`);
+      blob = await r.blob();
+    } else fail(`${no}: ${forms} 중 하나로 주세요.`);
+    const fromUrl = img.url ? decodeURIComponent(String(img.url).split(/[?#]/)[0].split('/').pop() || '') : '';
+    let type = String(blob.type || img.type || '').toLowerCase().split(';')[0];
+    type = TYPE_ALIAS[type] || type;
+    if (!Object.values(K.types).includes(type)) type = extType(img.name) || extType(fromUrl) || type;
+    const ext = Object.keys(K.types).find((k) => K.types[k] === type);
+    if (!ext) fail(`${no}: ${type || '알 수 없는 형식'}은 올릴 수 없습니다. 엔트리는 ${K.list}만 받습니다.`);
+    if (!blob.size) fail(`${no}: 내용이 비어 있습니다.`);
+    if (blob.size > K.maxMB * 1048576) fail(`${no}: ${(blob.size / 1048576).toFixed(1)}MB라 올릴 수 없습니다 (${K.maxMB}MB 이하).`);
+    const name = String(img.name || fromUrl || K.label).replace(/\.[a-z0-9]{2,4}$/i, '').trim().slice(0, 50) || K.label;
+    return { blob, ext, name };
+  }
+
+  // → { items: [picture/sound | null for each source, in order], rejected: [names] }
+  async function uploadAll(kind, sources) {
+    if (!M.isOnline()) fail(`${UPLOAD[kind].label} 올리기는 온라인 엔트리(playentry.org)에서만 됩니다. 오프라인 앱에서는 파일 경로로 넣으세요.`);
+    const list = Array.isArray(sources) ? sources : [sources];
+    if (!list.length) fail(`올릴 ${UPLOAD[kind].label}이 없습니다.`);
+    const src = [];
+    for (let i = 0; i < list.length; i++) src.push(await uploadSource(kind, list[i], i));
+    // unique file names, so each answer can be matched to its source even when some are left out
+    const used = new Set();
+    src.forEach((s, i) => {
+      let fn = `${s.name}.${s.ext}`;
+      if (used.has(fn)) fn = `${s.name} (${i + 1}).${s.ext}`;
+      used.add(fn);
+      s.file = new File([s.blob], fn, { type: UPLOAD[kind].types[s.ext] });
+    });
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    const headers = meta && meta.content ? { 'CSRF-Token': meta.content } : {};
+    const items = new Array(src.length).fill(null);
+    for (let k = 0; k < src.length; k += 10) {
+      const chunk = src.slice(k, k + 10);
+      const fd = new FormData();
+      fd.append('type', 'user');
+      chunk.forEach((s, j) => fd.append('uploadFile' + j, s.file));
+      let res;
+      try {
+        res = await fetch(`/rest/${kind}/upload`, { method: 'POST', body: fd, credentials: 'include', headers });
+      } catch (e) {
+        fail(`${UPLOAD[kind].label}을 엔트리 서버에 올리지 못했습니다: ` + (e && e.message));
+      }
+      let body = null;
+      try {
+        body = await res.json();
+      } catch (e) {}
+      if (!res.ok || !body) fail(`${UPLOAD[kind].label}을 엔트리 서버에 올리지 못했습니다 (HTTP ${res.status}${body && body.message ? ': ' + body.message : ''}).`);
+      // pictures answer {uploads:[...], xeye:{request, success}}, sounds answer [...]
+      const ups = (Array.isArray(body) ? body : body.uploads || body.result || []).filter((u) => u && u.filename);
+      const left = new Set(ups);
+      const matched = chunk.map((s) => {
+        const fn = s.file.name;
+        const base = fn.replace(/\.[^.]+$/, '');
+        const u = ups.find((x) => left.has(x) && (x.name === fn || x.name === base || Object.values(x.label || {}).includes(fn)));
+        if (u) left.delete(u);
+        return u;
+      });
+      // the server is expected to echo file names; if it did not, fall back to order when nothing is missing
+      if (!matched.some(Boolean) && ups.length === chunk.length) ups.forEach((u, j) => (matched[j] = u));
+      matched.forEach((u, j) => {
+        if (!u) return;
+        const s = chunk[j];
+        items[k + j] =
+          kind === 'picture'
+            ? { id: hash(), name: s.name, filename: u.filename, imageType: u.imageType || s.ext, dimension: u.dimension }
+            : { id: hash(), name: s.name, filename: u.filename, ext: u.ext || '.mp3', duration: u.duration };
+      });
+    }
+    return { items, rejected: src.filter((s, i) => !items[i]).map((s) => s.name) };
+  }
+  M.uploadPictures = async (images) => {
+    const r = await uploadAll('picture', images);
+    return { pictures: r.items, rejected: r.rejected };
+  };
+  M.uploadSounds = async (sounds) => {
+    const r = await uploadAll('sound', sounds);
+    return { sounds: r.items, rejected: r.rejected };
+  };
+  const rejectedNote = (names, kind = 'picture') =>
+    kind === 'picture'
+      ? `엔트리 서버의 이미지 검사를 통과하지 못해 올라가지 않았습니다: ${names.join(', ')}. 같은 그림을 다시 올리지 말고 다른 그림을 쓰세요.`
+      : `엔트리 서버가 받지 않았습니다: ${names.join(', ')}. 같은 파일을 다시 올리지 말고 사용자에게 알려 주세요.`;
+
+  // online: upload the images, then add one object with them as its pictures (the first one shown)
+  M.addPictureObject = async function (images, name, props, scene) {
+    const up = await M.uploadPictures(images);
+    const pics = up.pictures.filter(Boolean);
+    if (!pics.length) fail(rejectedNote(up.rejected));
+    const model = { id: hash(), objectType: 'sprite', sprite: { name: name || pics[0].name, pictures: pics, sounds: [], category: {} } };
+    const info = await M.addObjectModel(model, props, scene);
+    if (up.rejected.length) info.rejected = rejectedNote(up.rejected);
+    return info;
+  };
+
   M.addImageObject = async function (paths, name, props, scene) {
     M.needOffline('내 컴퓨터 이미지 파일 올리기');
     const pics = await window.ipcInvoke('importPictures', paths);
@@ -1673,9 +1822,12 @@
     });
   }
 
-  M.addPictures = async function (object, { library, files }) {
+  M.addPictures = async function (object, { library, files, images }) {
     await M.ensureStopped();
     const o = M.findObject(object);
+    // upload first (online only): nothing is added to the object when the upload itself fails
+    const up = images && images.length ? await M.uploadPictures(images) : null;
+    if (up && !up.pictures.some(Boolean) && !(library && library.length)) fail(rejectedNote(up.rejected));
     return withObject(o, '모양 추가', async () => {
       const prevPic = o.selectedPicture && o.selectedPicture.id;
       const added = [];
@@ -1683,6 +1835,7 @@
       let pics = [];
       if (files && files.length) M.needOffline('내 컴퓨터 그림 파일 올리기');
       if (library && library.length) pics = pics.concat(await importLibrary('picture', library));
+      if (up) pics = pics.concat(up.pictures.filter(Boolean));
       if (files && files.length) pics = pics.concat(await window.ipcInvoke('importPictures', files));
       pics.forEach((p) => {
         p.id = hash();
@@ -1705,19 +1858,24 @@
       } catch (e) {}
       const res = { object: o.name, added, pictures: o.pictures.map((p) => p.name), currentPicture: o.selectedPicture && o.selectedPicture.name };
       if (renamed.length) res.renamed = renamed;
+      if (up && up.rejected.length) res.rejected = rejectedNote(up.rejected);
       return res;
     });
   };
 
-  M.addSounds = async function (object, { library, files }) {
+  M.addSounds = async function (object, { library, files, mp3 }) {
     await M.ensureStopped();
     const o = M.findObject(object);
+    // online mp3 uploads ({base64, name} / {dataUrl} / {url}): upload first, nothing is added if it fails
+    const up = mp3 && mp3.length ? await M.uploadSounds(mp3) : null;
+    if (up && !up.sounds.some(Boolean) && !(library && library.length)) fail(rejectedNote(up.rejected, 'sound'));
     return withObject(o, '소리 추가', async () => {
       const added = [];
       const wanted = [];
       let sounds = [];
       if (files && files.length) M.needOffline('내 컴퓨터 소리 파일 올리기');
       if (library && library.length) sounds = sounds.concat(await importLibrary('sound', library));
+      if (up) sounds = sounds.concat(up.sounds.filter(Boolean));
       if (files && files.length) sounds = sounds.concat(await window.ipcInvoke('importSounds', files));
       for (const s of sounds) {
         s.id = hash();
@@ -1739,6 +1897,7 @@
       } catch (e) {}
       const res = { object: o.name, added, sounds: o.sounds.map((p) => p.name) };
       if (renamed.length) res.renamed = renamed;
+      if (up && up.rejected.length) res.rejected = rejectedNote(up.rejected, 'sound');
       return res;
     });
   };
@@ -1774,7 +1933,8 @@
 
   // Swap the file of existing pictures / sounds while keeping id and name, so blocks keep pointing at them.
   M.replaceAssets = async function (object, kind, items) {
-    M.needOffline('그림·소리 파일 교체');
+    // online: items are {ref, image} (pictures) or {ref, mp3} (sounds), uploaded to playentry.org first
+    const online = M.isOnline();
     await M.ensureStopped();
     const o = M.findObject(object);
     const isSound = kind === 'sound';
@@ -1786,8 +1946,17 @@
       if (!t) fail(`${label} "${it.ref}"가 "${o.name}"에 없습니다. 있는 ${label}: ${arr.map((x) => x.name).join(', ')}`);
       return t;
     });
+    let got = null;
+    if (online) {
+      const key = isSound ? 'mp3' : 'image';
+      if (items.some((it) => !it[key])) fail(`온라인에서 ${label}을 바꿀 때는 항목마다 ${key}가 필요합니다 ({ref, ${key}}).`);
+      const up = isSound ? await M.uploadSounds(items.map((it) => it.mp3)) : await M.uploadPictures(items.map((it) => it.image));
+      // replace all or nothing, so a rejected file never leaves the object half changed
+      if (up.rejected.length) fail(rejectedNote(up.rejected, kind) + ` 아무 ${label}도 바꾸지 않았습니다.`);
+      got = isSound ? up.sounds : up.pictures;
+    }
     return withObject(o, label + ' 교체', async () => {
-      const got = await window.ipcInvoke(isSound ? 'importSounds' : 'importPictures', items.map((it) => it.file));
+      if (!got) got = await window.ipcInvoke(isSound ? 'importSounds' : 'importPictures', items.map((it) => it.file));
       if (!got || got.length !== items.length) fail(`파일을 가져오지 못했습니다 (${(got || []).length}/${items.length}).`);
       const replaced = [];
       got.forEach((n, i) => {
@@ -1796,8 +1965,11 @@
         if (isSound) {
           t.filename = n.filename;
           t.ext = n.ext;
-          t.fileurl = url;
+          // online uploads have no fileurl/path: Entry.initSound builds /uploads/aa/bb/<filename>.mp3
+          if (url) t.fileurl = url;
+          else delete t.fileurl;
           if (n.path !== undefined) t.path = n.path;
+          else if (online) delete t.path;
           t.duration = n.duration;
           // load the new file under the same id (as Entry does when a sound is added)
           try {
@@ -1807,7 +1979,9 @@
           replaced.push({ name: t.name, id: t.id, duration: t.duration });
         } else {
           t.filename = n.filename;
-          t.fileurl = url;
+          // online uploads have no fileurl: Entry builds /uploads/aa/bb/image/<filename>.<type> from the filename
+          if (url) t.fileurl = url;
+          else delete t.fileurl;
           ['extension', 'imageType', 'dimension'].forEach((k) => {
             if (n[k] !== undefined) t[k] = n[k];
           });
@@ -3293,6 +3467,49 @@
     });
     return n2;
   };
+
+  // ---------------------------------------------------------------- help for browser agents
+  // The "Entry MCP 연결" extension also loads this file into online Entry pages, so an agent that can run
+  // JavaScript in the page (e.g. Claude in Chrome) can use the same helpers without the MCP server.
+  M.help = function () {
+    return [
+      '엔트리 조작 도우미 window.__entryMcp (Entry MCP 연결 확장이 넣어 둠). 이 페이지의 자바스크립트로 부르고, await가 붙은 것은 기다리세요. 결과는 객체이고, 실패하면 오류 메시지로 이유를 알려 줍니다.',
+      '',
+      '[보기]',
+      "__entryMcp.summary()  작품 요약(장면·오브젝트·변수·코드)",
+      "__entryMcp.getScript('오브젝트', 'python')  코드 보기('python' 또는 생략하면 블록 요약)",
+      "__entryMcp.blockReference({query:'말하기'})  블록 찾기(py에 엔트리파이썬 문법)",
+      "__entryMcp.findUsage('점수')  변수·리스트·신호·함수를 쓰는 곳",
+      '',
+      '[만들기·고치기] 여러 개는 한 번의 자바스크립트 실행에서 차례로 부르세요.',
+      "await __entryMcp.dataOp({kind:'variable', action:'add', name:'점수', value:0})  kind: variable|list|message|slide, action: add|set|rename|delete, 리스트는 items:[...]",
+      "await __entryMcp.addTextBox({text:'안녕', name:'제목'}, {x:0, y:100})",
+      "await __entryMcp.addEmptyObject('이름', {x:0, y:0})",
+      "await __entryMcp.addPictureObject([{svg:'<svg viewBox=\"0 0 100 100\">…</svg>', name:'주인공'}], '주인공', {x:0, y:0})  그림을 엔트리 서버에 올려 새 오브젝트로(그림마다 {svg} / {dataUrl} / {base64, type}, png·jpg·bmp·svg, 5MB 이하)",
+      "await __entryMcp.addPictures('주인공', {images:[{svg:'…', name:'걷기2'}]})  모양 추가  /  await __entryMcp.replaceAssets('주인공', 'picture', [{ref:'걷기2', image:{svg:'…'}}])  모양 바꾸기",
+      "await __entryMcp.addSounds('주인공', {mp3:[{dataUrl:'data:audio/mpeg;base64,…', name:'효과음'}]})  소리 추가(mp3만, 10MB 이하, {base64, name} / {dataUrl} / {url})  /  replaceAssets('주인공', 'sound', [{ref:'효과음', mp3:{…}}])",
+      "await __entryMcp.updateObject('제목', {x:10, y:20, size:80, visible:true})",
+      "await __entryMcp.setScript({object:'제목', python:'def when_start():\\n    Entry.print(\"안녕\")\\n'})  블록은 blocks:[...], 이어 붙이기는 mode:'append'. 결과의 warnings·created를 꼭 확인",
+      "엔트리파이썬: 변수는 명령 없이 점수 = 0, 점수 += 1처럼 쓰고(Entry.set_variable 같은 명령은 없음), 기다리기는 Entry.wait_for_sec(1), 계속 반복은 while True:",
+      "await __entryMcp.sceneOp({action:'add', name:'게임'})  add|rename|select|duplicate",
+      "await __entryMcp.setCodingMode('python')  또는 'block'",
+      '',
+      '[실행·확인]',
+      'await __entryMcp.run()  /  await __entryMcp.stop()  (정지하면 실행 중 바뀐 값은 처음 값으로 돌아감)',
+      "__entryMcp.runtimeState({variables:['점수'], objects:['제목']})  지금 값",
+      "await __entryMcp.watch({start:true, objects:['공'], props:['x','y'], variables:['점수'], duration_ms:3000})  시간에 따른 변화 요약",
+      "await __entryMcp.waitUntil({variable:'점수', op:'>=', value:10}, {maxMs:10000})  조건이 될 때까지 기다리기",
+      "__entryMcp.fireSignal('시작')  /  await __entryMcp.fireObjectClick('버튼')  /  __entryMcp.submitAnswer({text:'답'})",
+      '키보드 입력은 브라우저의 키 누르기로 하고, 그 전에 __entryMcp.releaseFocus()를 부르세요(글 입력칸에 포커스가 있으면 엔트리가 키를 무시함).',
+      '',
+      '[주의]',
+      "- 저장은 사용자가 원할 때만: await __entryMcp.onlineSave('작품 이름') (로그인 필요). 공유·게시 같은 계정 활동은 하지 마세요.",
+      "- 라이브러리 그림·소리는 엔트리 화면의 '오브젝트 추가하기'로 넣습니다. 사용자 컴퓨터의 파일은 페이지에서 읽을 수 없으니 사용자에게 올려 달라고 하거나, 그림을 svg로 직접 그려 올리세요.",
+      '- 엔트리 서버는 올린 그림을 검사해서 부적절한 그림은 받지 않습니다(결과의 rejected). 거부된 그림은 다시 올리지 마세요.',
+      '- 실행 결과는 탭이 화면에 보일 때만 정상 속도로 돕니다.',
+    ].join('\n');
+  };
+
   try {
     const WP = Entry.Workspace && Entry.Workspace.prototype;
     if (WP && WP.textToCode && !WP.__mcpWatermarkHook) {

@@ -35,7 +35,7 @@
    - 여러 사람이 같은 값을 쓰는 **실시간 변수/리스트**는 `real_time:true`(전역만), 서버에 값을 남기는 **공유 변수**는 `is_cloud:true`. 둘 다 엔트리 서버에 저장되므로 오프라인 앱에서는 실행 중 값이 바뀌지 않는다(실시간) — 이 부분은 오프라인에서 검증할 수 없으니 사용자에게 엔트리 웹에 올려 확인하라고 알린다.
 5. 코드: `entry_set_script` (python 또는 blocks). **결과의 warnings / created를 반드시 확인.**
    - **여러 개는 한 번에**: `entry_data {entries:[...]}`, `entry_add_object {objects:[...]}`, `entry_update_object {updates:[{object, props}, ...]}`, `entry_set_script {scripts:[{object, python}, ...]}`. 각 항목은 단일 호출 인자와 같은 형식이고, 실패한 항목만 `error`로 나온다. 도구를 한 번 부를 때마다 대화 전체를 다시 읽으므로 호출 수를 줄이는 것이 토큰을 가장 많이 아낀다.
-6. 검증: `entry_run` (스크린샷+상태) → `entry_input`(키/클릭/대답 입력) → `entry_runtime_state` / `entry_watch` → 문제 수정 반복
+6. 검증: `entry_run` (필요할 때만 `screenshot`·`state`) → `entry_input`(키/클릭/대답 입력) → `entry_runtime_state` / `entry_watch` → 문제 수정 반복
 7. `entry_project {action:"save"}` → 저장. 최종 화면은 `entry_screenshot {save_as}`로 남길 수 있음.
 
 ## 2-1. 온라인 엔트리 (playentry.org)

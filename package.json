@@ -1,6 +1,6 @@
 {
   "name": "entry-offline-mcp",
-  "version": "1.6.0",
+  "version": "1.5.0",
   "description": "MCP server that lets AI agents (Claude, Codex, ...) build Entry(엔트리) block-coding / Entry-Python projects by driving the locally installed Entry offline app (Windows and macOS), or online Entry (playentry.org) in Chrome through a companion extension",
   "keywords": [
     "mcp",
@@ -33,7 +33,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "start": "node src/index.js"
+    "start": "node src/index.js",
+    "prepack": "node scripts/sync-extension.js"
   },
   "dependencies": {
     "@electron/asar": "^4.3.2",

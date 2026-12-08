@@ -41,6 +41,8 @@ function listTools() {
 }
 
 (async () => {
+  // the extension's copy of the page helpers must match src/bridge.js
+  if (require('./sync-extension').sync()) console.log('updated extension/entry-helper.js');
   fs.rmSync(STAGE, { recursive: true, force: true });
   fs.mkdirSync(STAGE, { recursive: true });
   for (const f of ['src', 'extension', 'GUIDE.md', 'GUIDE_STYLE.md', 'README.md', 'CHANGELOG.md', 'LICENSE', 'package.json']) copy(f);
@@ -115,4 +117,11 @@ function listTools() {
   fs.rmSync(OUT, { force: true });
   execSync(`${mcpb} pack "${STAGE}" "${OUT}"`, { stdio: 'inherit' });
   console.log('built', OUT, (fs.statSync(OUT).size / 1024 / 1024).toFixed(2) + ' MB', tools.length + ' tools');
+  // release asset for Claude in Chrome / claude.ai users (no MCP server): the skill zip
+  const sk = require('./build-skill');
+  for (const f of sk.build()) console.log('built', f);
+  // the Chrome extension alone, for people who only use Claude in Chrome (unzip, then "load unpacked")
+  const EXT_ZIP = path.join(DIST, 'entry-mcp-extension.zip');
+  fs.writeFileSync(EXT_ZIP, sk.zip([{ name: 'entry-mcp-extension/', dir: true }, ...sk.listFiles(path.join(ROOT, 'extension'), 'entry-mcp-extension')]));
+  console.log('built', EXT_ZIP);
 })().catch((e) => { console.error(e); process.exit(1); });

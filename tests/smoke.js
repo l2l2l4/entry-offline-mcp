@@ -131,7 +131,11 @@ const check = (name, fn) => Promise.resolve().then(fn).then(() => { results.push
     const h = crypto.createHash('sha256').update(Buffer.from(man.key, 'base64')).digest('hex').slice(0, 32);
     const id = [...h].map((c) => String.fromCharCode(97 + parseInt(c, 16))).join('');
     assert.strictEqual(id, on.EXTENSION_ID, 'id from manifest key');
-    for (const f of [man.background.service_worker, man.action.default_popup, ...man.content_scripts[0].js]) assert.ok(fs.existsSync(path.join(__dirname, '..', 'extension', f)), 'missing ' + f);
+    for (const f of [man.background.service_worker, man.action.default_popup, ...man.content_scripts.flatMap((c) => c.js)]) assert.ok(fs.existsSync(path.join(__dirname, '..', 'extension', f)), 'missing ' + f);
+    // the page helpers for browser agents: loaded in the page itself, generated from src/bridge.js
+    assert.ok(man.content_scripts.some((c) => c.world === 'MAIN' && c.js.includes('entry-helper.js')), 'entry-helper.js runs in the page (world MAIN)');
+    const sx = require('../scripts/sync-extension');
+    assert.strictEqual(fs.readFileSync(sx.OUT, 'utf8'), sx.render(), 'extension/entry-helper.js is out of date: run node scripts/sync-extension.js');
     const hub = new on.ExtensionHub();
     const port = await hub.start();
     assert.ok(port, 'hub port: ' + hub.startError);
@@ -151,6 +155,56 @@ const check = (name, fn) => Promise.resolve().then(fn).then(() => { results.push
       hub.server.close();
       for (const c of hub.conns) c.ws.terminate();
     }
+  });
+
+  await check('Claude skills (plugin/skills): valid front matter, name = folder, mention only real helper functions / tools, zip with the folder on top', () => {
+    const root = path.join(__dirname, '..', 'plugin', 'skills');
+    const names = fs.readdirSync(root).filter((n) => fs.existsSync(path.join(root, n, 'SKILL.md')));
+    assert.ok(names.includes('entry-online') && names.includes('entry-coding'), 'skills found: ' + names);
+    const bridge = fs.readFileSync(path.join(__dirname, '..', 'src', 'bridge.js'), 'utf8');
+    const server = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.js'), 'utf8');
+    const popup = fs.readFileSync(path.join(__dirname, '..', 'extension', 'popup.js'), 'utf8');
+    for (const dirName of names) {
+      const md = fs.readFileSync(path.join(root, dirName, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
+      const fm = /^---\n([\s\S]*?)\n---\n/.exec(md);
+      assert.ok(fm, dirName + ': SKILL.md starts with --- front matter ---');
+      const name = (/^name:\s*(.+)$/m.exec(fm[1]) || [])[1];
+      const desc = (/^description:\s*(.+)$/m.exec(fm[1]) || [])[1] || '';
+      assert.strictEqual(name, dirName, 'skill name equals its folder name');
+      assert.ok(/^[a-z0-9-]{1,64}$/.test(name), name + ': lowercase letters, digits, hyphens, max 64');
+      assert.ok(desc.length > 0 && desc.length <= 1024 && !/[<>]/.test(desc), name + ': description 1..1024 chars, no angle brackets');
+      // every entry_* tool the skill names must exist in the server
+      for (const [, tool] of md.matchAll(/\b(entry_[a-z_]+)\b/g)) assert.ok(server.includes(`'${tool}'`), `${name} mentions ${tool}, which the server does not register`);
+      const z = require('../scripts/build-skill').zip([{ name: name + '/', dir: true }, { name: name + '/SKILL.md', data: Buffer.from(md) }]);
+      assert.strictEqual(z.readUInt32LE(0), 0x04034b50, 'zip local header');
+      assert.ok(z.includes(Buffer.from(name + '/SKILL.md')), 'zip holds <name>/SKILL.md');
+    }
+    // the online skill and the popup's start sentence may only name helper functions that exist
+    const online = fs.readFileSync(path.join(root, 'entry-online', 'SKILL.md'), 'utf8');
+    const used = new Set([...(online + popup).matchAll(/(?:`|__entryMcp\.)([a-zA-Z]+)\(/g)].map((m) => m[1]));
+    assert.ok(used.has('help') && used.size >= 8, 'found the helper calls: ' + [...used]);
+    for (const fn of used) assert.ok(bridge.includes(`M.${fn} = `), `skill/popup mention __entryMcp.${fn}() but bridge.js has no M.${fn}`);
+  });
+
+  await check('plugin: marketplace → ./plugin, versions match package.json, MCP server starts through launch.js', () => {
+    const ROOT = path.join(__dirname, '..');
+    const pkg = require('../package.json');
+    const market = JSON.parse(fs.readFileSync(path.join(ROOT, '.claude-plugin', 'marketplace.json'), 'utf8'));
+    const plug = JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin', '.claude-plugin', 'plugin.json'), 'utf8'));
+    const mcp = JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin', '.mcp.json'), 'utf8'));
+    assert.ok(market.name && market.owner && market.owner.name, 'marketplace name + owner.name');
+    const entry = market.plugins.find((p) => p.name === plug.name);
+    assert.ok(entry, 'marketplace lists the plugin by its manifest name');
+    assert.strictEqual(entry.source, './plugin');
+    assert.strictEqual(plug.version, pkg.version, 'plugin.json version = package.json version (bump both)');
+    assert.strictEqual(entry.version, pkg.version, 'marketplace plugin version = package.json version');
+    assert.ok(/^[a-z0-9][a-z0-9-]*$/.test(plug.name) && !/^(claude|anthropic|anthropics|cc-plugin)-/.test(plug.name), 'plugin name: kebab-case, not reserved');
+    const srv = mcp.mcpServers && mcp.mcpServers.entry;
+    assert.ok(srv && srv.command === 'node' && srv.args[0] === '${CLAUDE_PLUGIN_ROOT}/launch.js', '.mcp.json runs node launch.js');
+    assert.ok(fs.existsSync(path.join(ROOT, 'plugin', 'launch.js')), 'plugin/launch.js exists');
+    // launch.js must point npx at this release's tag
+    const launch = fs.readFileSync(path.join(ROOT, 'plugin', 'launch.js'), 'utf8');
+    assert.ok(launch.includes('refs/tags/v${version}') && launch.includes("require('./.claude-plugin/plugin.json')"), 'launch.js uses the plugin version tag');
   });
 
   await check('mp3 converter lookup does not crash', () => {

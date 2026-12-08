@@ -11,6 +11,8 @@
 
 **온라인 엔트리(playentry.org)도 됩니다** (1.5.0~): 크롬 확장 「Entry MCP 연결」을 한 번 설치하면, 같은 도구로 크롬에 열린 온라인 엔트리 작업 화면을 조작하고 내 계정에 저장할 수 있습니다. → [온라인 엔트리에서 쓰기](#온라인-엔트리playentryorg에서-쓰기-크롬-확장)
 
+MCP 서버 없이 크롬 옆 창의 Claude in Chrome에게 시킬 수도 있습니다. → [Claude in Chrome으로 쓰기](#claude-in-chrome으로-쓰기-mcp-서버-없이)
+
 > An MCP server that lets AI agents (Claude, Codex, ...) build Entry (Korean block-coding platform) projects by driving the locally installed Entry offline app (Windows and macOS).
 
 **Quick start** (needs Node.js 22+ and the Entry offline app installed):
@@ -38,6 +40,17 @@ Codex: add `[mcp_servers.entry]` with `command = 'npx'`, `args = ['-y', 'entry-o
 3. 채팅에서 새 대화를 열고 "엔트리로 ○○ 만들어줘"라고 부탁하세요.
 
 엔트리가 기본 위치가 아닌 곳에 있으면 확장 설정에서 실행 파일을 골라 주세요. Claude 데스크톱 전용이라 Claude Code·Codex는 아래 방법을 쓰세요.
+
+### 플러그인으로 설치 (Claude Code · Claude 앱, 1.5.0~)
+이 저장소는 플러그인 마켓플레이스이기도 합니다. 플러그인 `entry` 하나에 MCP 서버, 온라인 엔트리 스킬(`entry-online`, Claude in Chrome용), 토큰 절약 스킬(`entry-coding`)이 들어 있습니다.
+- **Claude Code:**
+  ```
+  claude plugin marketplace add l2l2l4/entry-offline-mcp
+  claude plugin install entry@entry-offline-mcp
+  ```
+  MCP 서버(엔트리 도구)와 스킬이 같이 설치됩니다. 첫 실행은 GitHub에서 받느라 10초쯤 걸립니다.
+- **Claude 앱(claude.ai · 데스크톱):** 사용자 지정(Customize) → **플러그인** → **추가 → 마켓플레이스 추가**에 `l2l2l4/entry-offline-mcp`를 넣고 `entry`를 설치합니다. 스킬은 계정에 저장돼 채팅·Cowork·Claude in Chrome 옆 창에서 쓰입니다. 플러그인 안의 MCP 서버는 내 컴퓨터에서 도는 Claude Code·Cowork에서만 켜지고 채팅에서는 쓰이지 않으니, 채팅에서 엔트리 도구를 쓰려면 위의 데스크톱 확장(.mcpb)을 설치하세요.
+- 이미 아래 방법으로 MCP 서버를 등록했다면 같은 서버가 두 번 뜨니 한쪽만 남기세요. 스킬을 직접 올려 두었다면 그것도 지우세요.
 
 ### 명령어로 설치 (Claude Code · Codex 등)
 npm에 올라가 있어서 패키지 이름(`entry-offline-mcp`)만으로 설치됩니다.
@@ -142,7 +155,16 @@ Claude · Codex ⇄ (MCP) ⇄ entry-offline-mcp ⇄ (127.0.0.1 WebSocket) ⇄ �
 ### 쓰는 법
 - "온라인 엔트리에서 별 피하기 게임 만들어줘"
 - "이 작품(https://playentry.org/ws/…) 열어서 점프 버그 고쳐줘"
+- "내 컴퓨터의 ○○.png로 주인공 만들어줘" → 엔트리 화면의 「파일 올리기」와 같은 방법으로 엔트리 서버에 올려서 넣습니다. 그림은 png·jpg·bmp·svg(5MB 이하), 소리는 mp3(10MB 이하, wav 등은 mp3로 바꿔서 올림)입니다. 엔트리 서버가 검사해서 받지 않은 그림은 넣지 않고 알려 줍니다.
 - "저장해줘" → 엔트리에 로그인돼 있으면 내 계정에 저장합니다(로그인은 직접 해 주세요). 새 작품은 새 탭에서 만들어서 열려 있던 작품을 덮어쓰지 않습니다.
+
+### Claude in Chrome으로 쓰기 (MCP 서버 없이)
+확장은 엔트리 작업 화면에 조작 도우미 `window.__entryMcp`도 넣어 둡니다(MCP 도구가 쓰는 것과 같은 코드). 그래서 MCP 서버나 Claude 데스크톱 없이, 크롬 옆 창의 **Claude in Chrome**에게 바로 시킬 수 있습니다. Claude가 페이지의 자바스크립트로 도우미를 불러 변수·오브젝트·코드를 만들고, 실행해서 값으로 확인합니다.
+1. 확장 설치: MCP 서버를 쓰지 않는다면 [최신 릴리스](https://github.com/l2l2l4/entry-offline-mcp/releases/latest)에서 `entry-mcp-extension.zip`을 받아 압축을 풀고, 위 설치의 3번처럼 그 폴더를 로드합니다. MCP로 이미 설치했다면 그대로 쓰면 됩니다.
+2. 엔트리 작업 화면(https://playentry.org/ws/new)을 엽니다.
+3. Claude가 도우미를 알게 해 줍니다. 알려 주지 않으면 Claude는 엔트리 내부를 직접 뒤져서 훨씬 느립니다. 둘 중 하나를 쓰세요.
+   - **스킬 받기 (한 번만):** 위 [플러그인으로 설치](#플러그인으로-설치-claude-code--claude-앱-150)로 플러그인 `entry`를 설치하거나, 릴리스의 `entry-online-skill.zip`을 claude.ai의 **사용자 지정(Customize) → 스킬 → + → 스킬 업로드**로 올립니다. 그다음부터는 "엔트리에서 점수 게임 만들어줘"라고만 하면 됩니다. 옆 창이 스킬을 쓰는 것은 요금제에 따라 다를 수 있습니다(옆 창이 Cowork로 도는 요금제).
+   - **시작 문장 붙여 넣기:** 확장 아이콘 → **시작 문장 복사** → Claude in Chrome 옆 창에 붙여 넣고, 뒤에 만들 작품을 적습니다.
 
 ### 안전장치
 - 확장은 **엔트리 작업 화면(`https://playentry.org/ws/…`) 탭 하나**에만, 정해진 명령(코드 실행, 키·마우스 입력, 화면 캡처)만 전달합니다. 다른 사이트와 다른 탭은 건드리지 않습니다.
@@ -151,7 +173,8 @@ Claude · Codex ⇄ (MCP) ⇄ entry-offline-mcp ⇄ (127.0.0.1 WebSocket) ⇄ �
 - 작품 공유·게시·댓글 같은 계정 활동은 하지 않도록 AI에게 안내합니다.
 
 ### 아직 안 되는 것
-- **내 컴퓨터의 그림·소리 파일 올리기**: 엔트리 라이브러리(2천여 개 스프라이트·그림·소리)만 넣을 수 있습니다. 라이브러리 검색은 엔트리 오프라인 앱에 들어 있는 목록을 쓰므로 오프라인 앱이 설치돼 있어야 합니다. 직접 그린 그림은 엔트리 화면에서 직접 올려 주세요.
+- **라이브러리 검색**: 엔트리 오프라인 앱에 들어 있는 목록을 쓰므로 오프라인 앱이 설치돼 있어야 합니다.
+- **작품에 이미 들어 있는 소리를 mp3로 바꾸기**(`convert_sounds`): 새로 넣는 소리는 mp3로 바꿔서 올리니 문제없습니다.
 - **.ent 파일 열기·저장**: 온라인에서는 엔트리 서버에 저장합니다. .ent 파일은 엔트리 화면의 「오프라인 작품 불러오기」를 쓰세요.
 - 엔트리 탭이 다른 탭에 가려지거나 창이 최소화되면 크롬이 실행을 멈추거나 느리게 합니다. 실행 테스트 중에는 엔트리 탭을 띄워 두세요(그럴 때는 AI가 결과에서 경고를 받습니다).
 - 로그인한 상태의 저장은 개발자가 아직 직접 시험하지 못했습니다(로그인 안 된 상태에서 "로그인 후 이용" 안내를 받는 것까지 확인). 문제가 있으면 이슈로 알려 주세요.
