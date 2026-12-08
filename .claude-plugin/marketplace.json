@@ -7,7 +7,7 @@
       "name": "entry",
       "source": "./plugin",
       "description": "엔트리 오프라인 앱·온라인 엔트리를 조작하는 MCP 서버와, Claude in Chrome용 온라인 엔트리 스킬, 토큰 절약 스킬",
-      "version": "1.5.0"
+      "version": "1.5.1"
     }
   ]
 }

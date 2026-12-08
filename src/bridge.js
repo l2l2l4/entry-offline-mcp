@@ -3,7 +3,7 @@
 // It defines window.__entryMcp, a helper layer on top of the Entry (entryjs) runtime.
 // It must be plain browser JS (no require / import).
 (function () {
-  const VERSION = 45;
+  const VERSION = 48;
   if (window.__entryMcp && window.__entryMcp.VERSION === VERSION) return;
 
   const M = { VERSION };
@@ -942,6 +942,47 @@
     else if (obj.script.toJSON().some(isCommentThread)) code = new Entry.Code(obj.script.toJSON().filter((t) => !isCommentThread(t)), obj);
     return p.parse(code, Entry.Parser.PARSE_GENERAL);
   };
+  // python for reading: Entry puts every global variable / list (with all list items) on top of each
+  // conversion, so a big project repeats hundreds of lines per object. Drop that header (values: entry_status).
+  M.pyCode = function (obj, threadsJson) {
+    const t = String(M.threadsToPython(obj, threadsJson) || '');
+    const ls = t.split('\n');
+    let k = 0;
+    while (k < ls.length && /^[^\s#][^=]*=[^=]/.test(ls[k]) && !/^def\s/.test(ls[k])) k++;
+    while (k < ls.length && !ls[k].trim()) k++;
+    return k ? ls.slice(k).join('\n') : t;
+  };
+
+  // Entry-Python event names ("def when_start_scene():"), read from the blocks' own python syntax.
+  // block type -> python name, e.g. when_scene_start -> when_start_scene
+  let _pyEvents = null;
+  function pyEvents() {
+    if (_pyEvents) return _pyEvents;
+    const map = new Map();
+    Object.keys(Entry.block || {}).forEach((type) => {
+      const b = Entry.block[type];
+      const py = b && b.syntax && b.syntax.py;
+      (Array.isArray(py) ? py : py ? [py] : []).forEach((x) => {
+        const m = /^def\s+(when_\w+)\s*\(/.exec(String(typeof x === 'string' ? x : (x && x.syntax) || ''));
+        if (m && !map.has(type)) map.set(type, m[1]);
+      });
+    });
+    _pyEvents = { byType: map, names: new Set(map.values()) };
+    return _pyEvents;
+  }
+  // def when_xxx(): that is not an event name silently becomes a plain function (it never starts by itself)
+  function pyEventTypos(python) {
+    const ev = pyEvents();
+    if (!ev.names.size) return [];
+    const defs = [...new Set([...String(python).matchAll(/^\s*def\s+(when_\w+)\s*\(/gm)].map((m) => m[1]))];
+    const key = (n) => n.split('_').sort().join('_');
+    return defs
+      .filter((n) => !ev.names.has(n))
+      .map((n) => {
+        const guess = ev.byType.get(n) || [...ev.names].find((e) => key(e) === key(n));
+        return `def ${n}()는 엔트리 이벤트가 아니라 일반 함수가 됩니다(저절로 실행되지 않음)${guess ? `. 이벤트는 def ${guess}()` : '. entry_block_reference {category:"start"}로 이벤트 이름을 확인하세요'}`;
+      });
+  }
 
   // Entry-Python uses different names than the block values for some dropdowns
   // (e.g. python "mouse_pointer" == block "mouse", python "edge" == block "wall").
@@ -1126,6 +1167,7 @@
         throw e;
       }
       threads.forEach((t) => fixPyValues(t, ctx.warnings));
+      pyEventTypos(python).forEach((w) => ctx.warnings.push(w));
       ctx.count = countBlocks([].concat(...threads.map((t) => t || [])));
       const masked = String(python).split('\n').map(maskLine).join('\n');
       if (/\.find\s*\(/.test(masked)) ctx.warnings.push('s.find(x)는 엔트리에서 1부터 센 위치이고, 없으면 0입니다 (파이썬은 0부터, 없으면 -1). 비교하는 값을 확인하세요.');
@@ -1345,6 +1387,8 @@
   };
 
   // ---------------------------------------------------------------- summary
+  // Values equal to Entry's defaults are left out (rotation 0, direction 90, visible, rotateMethod free,
+  // unlocked, no sounds, no script, black text on white): a big project lists dozens of objects.
   M.objectInfo = function (o, opts) {
     const e = o.entity;
     const info = {
@@ -1355,32 +1399,39 @@
       x: round(e.getX()),
       y: round(e.getY()),
       size: round(e.getSize()),
-      rotation: round(e.getRotation()),
-      direction: round(e.getDirection()),
-      visible: e.getVisible(),
-      rotateMethod: o.getRotateMethod(),
-      locked: o.getLock ? o.getLock() : undefined,
       layer: Entry.container.getCurrentObjects().indexOf(o),
     };
+    const rot = round(e.getRotation());
+    const dir = round(e.getDirection());
+    if (rot) info.rotation = rot;
+    if (dir !== 90) info.direction = dir;
+    if (!e.getVisible()) info.visible = false;
+    const rm = o.getRotateMethod();
+    if (rm && rm !== 'free') info.rotateMethod = rm;
+    if (o.getLock && o.getLock()) info.locked = true;
     if (o.objectType === 'textBox') {
       info.text = e.getText();
       info.font = e.getFont && e.getFont();
-      info.color = e.getColour();
-      info.bgColor = e.getBGColour();
+      const color = e.getColour();
+      const bg = e.getBGColour();
+      if (color && String(color).toLowerCase() !== '#000000') info.color = color;
+      if (bg && String(bg).toLowerCase() !== '#ffffff') info.bgColor = bg;
     } else {
       info.pictures = o.pictures.map((p) => p.name);
       info.currentPicture = o.selectedPicture && o.selectedPicture.name;
       info.width = round(e.getWidth() * e.getScaleX());
       info.height = round(e.getHeight() * e.getScaleY());
     }
-    info.sounds = o.sounds.map((s) => s.name);
+    if (o.sounds.length) info.sounds = o.sounds.map((s) => s.name);
     const threads = o.script.getThreads ? o.script.getThreads() : [];
-    info.scriptThreads = threads.length;
-    info.scriptBlocks = o.script.getBlockList ? o.script.getBlockList().length : undefined;
+    if (threads.length) {
+      info.scriptThreads = threads.length;
+      info.scriptBlocks = o.script.getBlockList ? o.script.getBlockList().length : undefined;
+    }
     if (opts && opts.scripts === 'blocks') info.script = M.compactScript(o);
     if (opts && opts.scripts === 'python') {
       try {
-        info.python = M.threadsToPython(o);
+        info.python = M.pyCode(o);
       } catch (err) {
         info.python = '# (파이썬 변환 불가: ' + err.message + ')';
       }
@@ -1411,12 +1462,32 @@
       scenes: scList.map((s) => (opts.brief ? { name: s.name, objects: Entry.container.getSceneObjects(s).map((o) => o.name) } : { id: s.id, name: s.name, objects: Entry.container.getSceneObjects(s).map((o) => M.objectInfo(o, opts)) })),
     };
     if (opts.brief) res.counts = { scenes: scenes().length, objects: allObjects().length, variables: V.variables_.length, lists: V.lists_.length, messages: V.messages_.length, functions: Object.keys(V.functions_).length };
-    if (want('variables')) res.variables = V.variables_.map((v) => ({ name: v.name_, id: v.id_, type: v.type, scope: v.object_ ? 'local:' + ((M.findObject(v.object_, { optional: true }) || {}).name || v.object_) : 'global', value: v.getValue ? v.getValue() : v.value_, visible: v.isVisible ? v.isVisible() : v.visible_ }));
-    if (want('lists')) res.lists = V.lists_.map((v) => ({ name: v.name_, id: v.id_, scope: v.object_ ? 'local:' + ((M.findObject(v.object_, { optional: true }) || {}).name || v.object_) : 'global', items: (v.array_ || []).map((x) => x.data).slice(0, 50), length: (v.array_ || []).length, visible: v.isVisible ? v.isVisible() : v.visible_ }));
-    if (want('messages')) res.messages = V.messages_.map((m) => ({ name: m.name, id: m.id }));
+    // compact: global scope, type "variable" and shown-on-stage are the defaults and left out
+    const scopeOf = (v) => (v.object_ ? 'local:' + ((M.findObject(v.object_, { optional: true }) || {}).name || v.object_) : undefined);
+    const shown = (v) => (v.isVisible ? v.isVisible() : v.visible_);
+    if (want('variables'))
+      res.variables = V.variables_.map((v) => {
+        const r = { name: v.name_, value: v.getValue ? v.getValue() : v.value_ };
+        const sc = scopeOf(v);
+        if (sc) r.scope = sc;
+        if (v.type && v.type !== 'variable') r.type = v.type;
+        if (!shown(v)) r.visible = false;
+        return r;
+      });
+    if (want('lists'))
+      res.lists = V.lists_.map((v) => {
+        const items = (v.array_ || []).map((x) => x.data);
+        const r = { name: v.name_, length: items.length, items: items.slice(0, 10) };
+        if (items.length > 10) r.items.push(`…(+${items.length - 10}, entry_runtime_state lists=['${v.name_}'])`);
+        const sc = scopeOf(v);
+        if (sc) r.scope = sc;
+        if (!shown(v)) r.visible = false;
+        return r;
+      });
+    if (want('messages')) res.messages = V.messages_.map((m) => m.name);
     if (want('functions')) res.functions = Object.values(V.functions_).map((f) => M.functionInfo(f, opts.scripts === 'blocks'));
     const wm = M.watermarkInfo();
-    res.aiWatermark = want('watermark') ? wm : { marked: wm.marked };
+    res.aiWatermark = inc.has('watermark') || inc.has('all') ? wm : { marked: wm.marked };
     if (opts.brief && !inc.size) res.more = "변수·리스트·신호·함수는 include로 요청하세요 (예: include=['variables','lists'])";
     if (sel && Entry.playground.object !== sel) {
       try {
@@ -1523,21 +1594,13 @@
     const hasThread = opts.thread !== undefined && opts.thread !== null;
     const filtered = hasThread || opts.event || opts.search || opts.offset;
     if (!filtered) {
-      const full = format === 'raw' ? JSON.stringify(o.script.toJSON()) : format === 'python' ? M.threadsToPython(o) : M.compactScript(o);
+      const full = format === 'raw' ? JSON.stringify(o.script.toJSON()) : format === 'python' ? M.pyCode(o) : M.compactScript(o);
       if ((typeof full === 'string' ? full : JSON.stringify(full)).length <= maxChars) return full;
     }
     const all = o.script.toJSON().filter((t) => !isCommentThread(t));
     const ctx = { object: o };
     const compactOf = (i) => all[i].map((b) => M.compactBlock(b, ctx));
-    // per-thread python without the global variable declarations Entry puts on top of every conversion
-    const pyOf = (i) => {
-      const t = String(M.threadsToPython(o, [all[i]]) || '');
-      const ls = t.split('\n');
-      let k = 0;
-      while (k < ls.length && /^[^\s#][^=]*=[^=]/.test(ls[k]) && !/^def\s/.test(ls[k])) k++;
-      while (k < ls.length && !ls[k].trim()) k++;
-      return k && k < ls.length ? ls.slice(k).join('\n') : t;
-    };
+    const pyOf = (i) => M.pyCode(o, [all[i]]);
     let idx = all.map((t, i) => i);
     if (hasThread) {
       const t = opts.thread;
@@ -2128,6 +2191,84 @@
     return res;
   };
 
+  // Variables / lists / messages / functions nothing uses, variables and lists that are only written
+  // (never read), messages only sent or only received, functions never called. One pass over all code.
+  const WRITE_BLOCKS = new Set(['set_variable', 'change_variable', 'add_value_to_list', 'remove_value_from_list', 'insert_value_to_list', 'change_value_list_index']);
+  const SHOW_BLOCKS = new Set(['show_variable', 'hide_variable', 'show_list', 'hide_list']);
+  M.unusedData = function () {
+    const V = vc();
+    const ownerName = (id) => (id ? (M.findObject(id, { optional: true }) || {}).name : undefined);
+    const tally = new Map(); // id -> {read, write, show, send, receive, call}
+    const t = (id) => tally.get(id) || (tally.set(id, { read: 0, write: 0, show: 0, send: 0, receive: 0, call: 0 }), tally.get(id));
+    const msgIds = new Set(V.messages_.map((m) => m.id));
+    const dataIds = new Set([...V.variables_, ...V.lists_].map((v) => v.id_));
+    const walk = (x) => {
+      if (Array.isArray(x)) return x.forEach(walk);
+      if (!x || typeof x !== 'object' || typeof x.type !== 'string' || x.type === 'comment') return;
+      if (/^func_/.test(x.type)) t(x.type.slice(5)).call++;
+      const schema = Entry.block[x.type];
+      ((schema && schema.params) || []).forEach((ps, i) => {
+        if (!ps || ps.type !== 'DropdownDynamic') return;
+        const v = String((x.params || [])[i]);
+        if (dataIds.has(v)) {
+          const c = t(v);
+          if (WRITE_BLOCKS.has(x.type)) c.write++;
+          else if (SHOW_BLOCKS.has(x.type)) c.show++;
+          else c.read++;
+        } else if (msgIds.has(v)) {
+          const c = t(v);
+          if (x.type === 'when_message_cast') c.receive++;
+          else c.send++;
+        }
+      });
+      (x.params || []).forEach((p) => p && typeof p === 'object' && walk(p));
+      (x.statements || []).forEach(walk);
+    };
+    allObjects().forEach((o) => {
+      try {
+        o.script.toJSON().filter((th) => !isCommentThread(th)).forEach(walk);
+      } catch (e) {}
+    });
+    Object.values(V.functions_).forEach((f) => {
+      try {
+        walk(f.content.toJSON());
+      } catch (e) {}
+    });
+    const label = (v) => (v.object_ ? `${ownerName(v.object_)}.${v.name_}` : v.name_);
+    const get = (id) => tally.get(id) || { read: 0, write: 0, show: 0, send: 0, receive: 0, call: 0 };
+    const res = { unusedVariables: [], writeOnlyVariables: [], unusedLists: [], writeOnlyLists: [], shownOnly: [], unusedMessages: [], sendOnlyMessages: [], receiveOnlyMessages: [], uncalledFunctions: [] };
+    V.variables_.forEach((v) => {
+      if (v.name_ === WM.varName) return; // the AI notice variable stays (protected)
+      const c = get(v.id_);
+      const shown = v.isVisible && v.isVisible();
+      // code never touches it but it is on the stage: a fixed value on purpose, or a leftover
+      if (!c.read && !c.write && !c.show) res[shown ? 'shownOnly' : 'unusedVariables'].push(label(v));
+      else if (!c.read && !shown) res.writeOnlyVariables.push(label(v));
+    });
+    V.lists_.forEach((v) => {
+      const c = get(v.id_);
+      const shown = v.isVisible && v.isVisible();
+      if (!c.read && !c.write && !c.show) res[shown ? 'shownOnly' : 'unusedLists'].push(label(v) + (shown ? ' (리스트)' : ''));
+      else if (!c.read && !shown) res.writeOnlyLists.push(label(v));
+    });
+    V.messages_.forEach((m) => {
+      const c = get(m.id);
+      if (!c.send && !c.receive) res.unusedMessages.push(m.name);
+      else if (!c.receive) res.sendOnlyMessages.push(m.name);
+      else if (!c.send) res.receiveOnlyMessages.push(m.name);
+    });
+    Object.values(V.functions_).forEach((f) => {
+      if (!get(f.id).call) res.uncalledFunctions.push(funcName(f));
+    });
+    Object.keys(res).forEach((k) => {
+      if (!res[k].length) delete res[k];
+    });
+    res.checked = { variables: V.variables_.length, lists: V.lists_.length, messages: V.messages_.length, functions: Object.keys(V.functions_).length };
+    if (Object.keys(res).length === 1) res.note = '안 쓰는 것이 없습니다.';
+    else res.note = `${res.shownOnly ? 'shownOnly = 코드에서는 안 쓰고 무대에 보이기만 하는 것(일부러 둔 표시인지 확인). ' : ''}지우기 전에 entry_find_usage {name}로 확인하세요. ${WM.varName}(AI 사용 표시) 변수는 지우지 않는 것이라 목록에서 뺐습니다.`;
+    return res;
+  };
+
   // the whole script of an object, for a backup before it is replaced
   M.scriptBackup = function (ref) {
     const o = M.findObject(ref);
@@ -2509,6 +2650,109 @@
     const total = pool.length;
     const lim = limit || 60;
     return { total, shown: Math.min(total, lim), blocks: pool.slice(0, lim).map((t) => M.blockSpec(t, detail)) };
+  };
+
+  // ---------------------------------------------------------------- test runs: mute, frame step, fps
+  // Test runs are muted with SoundJS's master mute (Entry's volume blocks change the volume, not the mute,
+  // and Entry's own stop resets the volume but never the mute). Stopping, by the AI or by the user,
+  // gives the sound back, so a later run the user starts is never silent.
+  M.testMute = function (on) {
+    const S = window.createjs && createjs.Sound;
+    if (!S || !S.setMute || !S.getMute) return false;
+    if (!Entry.__mcpMuteHook && Entry.addEventListener) {
+      Entry.__mcpMuteHook = true;
+      Entry.addEventListener('stop', () => {
+        if (!Entry.__mcpMuted) return;
+        Entry.__mcpMuted = false;
+        try {
+          createjs.Sound.setMute(false);
+        } catch (e) {}
+      });
+    }
+    if (on) {
+      if (!S.getMute()) {
+        S.setMute(true);
+        Entry.__mcpMuted = true;
+      }
+    } else if (Entry.__mcpMuted) {
+      S.setMute(false);
+      Entry.__mcpMuted = false;
+    }
+    return !!Entry.__mcpMuted;
+  };
+  M.isTestMuted = () => !!Entry.__mcpMuted;
+
+  // Advance the running project by n frames by hand (pauses it first). Works while the window is hidden
+  // or minimized, when the browser slows or stops the engine's timer. 3 frames at a time with a short
+  // rest in between, so a heavy project does not freeze the page.
+  // a pause that background tabs do not throttle (setTimeout there waits a second or more)
+  const yieldTask = () =>
+    new Promise((r) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => r();
+      ch.port2.postMessage(0);
+    });
+  M.stepFrames = async function (n) {
+    n = Math.max(1, Math.min(600, Math.floor(Number(n) || 1)));
+    if (Entry.engine.isState('stop')) fail('실행 중이 아닙니다. entry_run(start)로 실행한 뒤 step 하세요.');
+    if (Entry.engine.isState('run')) Entry.engine.togglePause();
+    await yieldTask();
+    const t0 = performance.now();
+    // "wait N seconds" blocks use real timers that stand still while paused: move them on one frame per step
+    // (waits started during the steps get paused first, like the engine does for the ones it already had)
+    const frameMs = 1000 / (Entry.FPS || 60);
+    const held = new Set(Entry.timerInstances || []);
+    const tickWaits = () => {
+      (Entry.timerInstances || []).slice().forEach((t) => {
+        if (!t.cb) return;
+        if (!held.has(t)) {
+          held.add(t);
+          t.pause();
+        }
+        t.ms -= frameMs;
+        if (t.ms <= 0) t.callback();
+      });
+    };
+    for (let i = 0; i < n; i++) {
+      try {
+        tickWaits();
+      } catch (e) {}
+      Entry.container.mapObjectOnScene(Entry.engine.computeFunction);
+      try {
+        if (typeof Entry.engine._processEngineTimeouts === 'function') Entry.engine._processEngineTimeouts();
+      } catch (e) {}
+      if (i % 3 === 2 && i < n - 1) await yieldTask();
+    }
+    Entry.requestUpdate = true;
+    try {
+      Entry.stage.update();
+    } catch (e) {}
+    return { stepped: n, ms: Math.round(performance.now() - t0), engine: Entry.engine.state };
+  };
+  M.resumeRun = function () {
+    if (Entry.engine.isState('pause')) Entry.engine.togglePause();
+    return Entry.engine.state;
+  };
+
+  // engine updates per second while running (Entry aims at 60): counts its per-frame timeout pass
+  M.measureFps = async function (ms) {
+    const e = Entry.engine;
+    if (!e.isState('run') || e.isState('pause') || typeof e._processEngineTimeouts !== 'function') return null;
+    const own = Object.prototype.hasOwnProperty.call(e, '_processEngineTimeouts');
+    const orig = e._processEngineTimeouts;
+    let n = 0;
+    e._processEngineTimeouts = function () {
+      n++;
+      return orig.apply(this, arguments);
+    };
+    const t0 = performance.now();
+    try {
+      await sleep(ms || 600);
+    } finally {
+      if (own) e._processEngineTimeouts = orig;
+      else delete e._processEngineTimeouts;
+    }
+    return Math.round((n * 1000) / Math.max(1, performance.now() - t0));
   };
 
   // ---------------------------------------------------------------- runtime
@@ -3242,13 +3486,45 @@
     return { scenes: scenes().length, objects: allObjects().length, pictures, sounds, variables: V.variables_.length, lists: V.lists_.map((l) => l.name_), messages: V.messages_.length, functions: Object.keys(V.functions_).length };
   };
 
-  // opts.firstScene (default true): save with the first scene selected, so the work opens there.
+  // opts.scene: save with that scene selected; else opts.firstScene (default true): the first scene, so the work opens there.
   // opts.restoreValues: put variables / lists back to their values from open time (+ entry_data edits) first.
   // online: the page's own save (same as Ctrl+S / 저장하기) into the user's account. Reports what the page showed.
-  M.onlineSave = async function (name) {
+  // thumbnailScene: the site always draws the FIRST scene's stage as the thumbnail
+  // (selectObjectContainer(scenes_[0]) → capture → selectObjectContainer(selectedScene)); redirect that one call.
+  M.onlineSave = async function (name, thumbnailScene) {
     if (!M.isOnline()) fail('온라인 엔트리가 아닙니다.');
     await M.ensureStopped();
     if (name) M.setProjectName(name);
+    const thumb = thumbnailScene ? M.findScene(thumbnailScene) : null;
+    const stage = Entry.stage;
+    const origSelect = stage.selectObjectContainer;
+    const ownSelect = Object.prototype.hasOwnProperty.call(stage, 'selectObjectContainer');
+    let redirected = false;
+    if (thumb && thumb !== scenes()[0]) {
+      stage.selectObjectContainer = function (sc) {
+        if (!redirected && sc === Entry.scene.scenes_[0]) {
+          redirected = true;
+          sc = thumb;
+        }
+        return origSelect.call(this, sc);
+      };
+    }
+    try {
+      return await onlineSaveRun(name, thumb, () => redirected);
+    } finally {
+      if (stage.selectObjectContainer !== origSelect) {
+        if (ownSelect) stage.selectObjectContainer = origSelect;
+        else delete stage.selectObjectContainer;
+      }
+      if (redirected) {
+        try {
+          origSelect.call(stage, Entry.scene.selectedScene);
+          Entry.stage.update();
+        } catch (e) {}
+      }
+    }
+  };
+  const onlineSaveRun = async function (name, thumb, wasRedirected) {
     try {
       Entry.stage.handle && Entry.stage.handle.setVisible(false);
       Entry.stage.update();
@@ -3282,6 +3558,7 @@
     const needLogin = all.some((m) => /로그인/.test(m));
     const failed = all.some((m) => /실패|오류|error/i.test(m));
     const res = { name: M.projectName(), url: location.href.split('?')[0], messages: all.slice(0, 8) };
+    if (thumb) res.thumbnailScene = wasRedirected() || thumb === scenes()[0] ? thumb.name : null;
     if (location.pathname !== before) res.newUrl = true;
     if (needLogin) {
       res.saved = false;
@@ -3315,9 +3592,9 @@
     }
     const prevScene = Entry.scene.selectedScene;
     const prevObj = Entry.playground.object;
-    const first = scenes()[0];
+    const first = opts.scene ? M.findScene(opts.scene) : opts.firstScene !== false ? scenes()[0] : null;
     let switched = false;
-    if (opts.firstScene !== false && first && prevScene !== first) {
+    if (first && prevScene !== first) {
       Entry.scene.selectScene(first);
       switched = true;
       await sleep(150);
@@ -3352,7 +3629,7 @@
     Object.keys(now.lists).forEach((k) => {
       if (!Object.prototype.hasOwnProperty.call(M._base.lists, k)) M._base.lists[k] = now.lists[k];
     });
-    const res = { saved: path, name: p.name, openScene: opts.firstScene !== false && first ? first.name : prevScene && prevScene.name, counts };
+    const res = { saved: path, name: p.name, openScene: first ? first.name : prevScene && prevScene.name, counts };
     if (restored) res.restoredValues = restored;
     else if (changed.length) {
       res.valuesChanged = publicDiff(changed).slice(0, 30);
@@ -3479,7 +3756,7 @@
       "__entryMcp.summary()  작품 요약(장면·오브젝트·변수·코드)",
       "__entryMcp.getScript('오브젝트', 'python')  코드 보기('python' 또는 생략하면 블록 요약)",
       "__entryMcp.blockReference({query:'말하기'})  블록 찾기(py에 엔트리파이썬 문법)",
-      "__entryMcp.findUsage('점수')  변수·리스트·신호·함수를 쓰는 곳",
+      "__entryMcp.findUsage('점수')  변수·리스트·신호·함수를 쓰는 곳  /  __entryMcp.unusedData()  안 쓰는 변수·리스트·신호·함수",
       '',
       '[만들기·고치기] 여러 개는 한 번의 자바스크립트 실행에서 차례로 부르세요.',
       "await __entryMcp.dataOp({kind:'variable', action:'add', name:'점수', value:0})  kind: variable|list|message|slide, action: add|set|rename|delete, 리스트는 items:[...]",
@@ -3496,6 +3773,7 @@
       '',
       '[실행·확인]',
       'await __entryMcp.run()  /  await __entryMcp.stop()  (정지하면 실행 중 바뀐 값은 처음 값으로 돌아감)',
+      '__entryMcp.testMute(true)  테스트 동안 소리 끄기(정지하면 다시 켜짐)  /  await __entryMcp.stepFrames(30)  실행 중 프레임 직접 넘기기(뒤에 일시정지)',
       "__entryMcp.runtimeState({variables:['점수'], objects:['제목']})  지금 값",
       "await __entryMcp.watch({start:true, objects:['공'], props:['x','y'], variables:['점수'], duration_ms:3000})  시간에 따른 변화 요약",
       "await __entryMcp.waitUntil({variable:'점수', op:'>=', value:10}, {maxMs:10000})  조건이 될 때까지 기다리기",
@@ -3503,10 +3781,10 @@
       '키보드 입력은 브라우저의 키 누르기로 하고, 그 전에 __entryMcp.releaseFocus()를 부르세요(글 입력칸에 포커스가 있으면 엔트리가 키를 무시함).',
       '',
       '[주의]',
-      "- 저장은 사용자가 원할 때만: await __entryMcp.onlineSave('작품 이름') (로그인 필요). 공유·게시 같은 계정 활동은 하지 마세요.",
+      "- 저장은 사용자가 원할 때만: await __entryMcp.onlineSave('작품 이름', '썸네일 장면'(생략하면 첫 장면)) (로그인 필요). 공유·게시 같은 계정 활동은 하지 마세요.",
       "- 라이브러리 그림·소리는 엔트리 화면의 '오브젝트 추가하기'로 넣습니다. 사용자 컴퓨터의 파일은 페이지에서 읽을 수 없으니 사용자에게 올려 달라고 하거나, 그림을 svg로 직접 그려 올리세요.",
       '- 엔트리 서버는 올린 그림을 검사해서 부적절한 그림은 받지 않습니다(결과의 rejected). 거부된 그림은 다시 올리지 마세요.',
-      '- 실행 결과는 탭이 화면에 보일 때만 정상 속도로 돕니다.',
+      '- 실행 결과는 탭이 화면에 보일 때만 정상 속도로 돕니다. 가려져 있으면 stepFrames(n)으로 확인하세요.',
     ].join('\n');
   };
 

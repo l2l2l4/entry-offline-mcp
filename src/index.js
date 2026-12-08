@@ -50,6 +50,8 @@ function defaultHome() {
 }
 const HOME = defaultHome();
 const DIRS = { home: HOME, projects: path.join(HOME, 'projects'), images: path.join(HOME, 'images'), sounds: path.join(HOME, 'sounds'), screenshots: path.join(HOME, 'screenshots'), json: path.join(HOME, 'json') };
+// shown in launch / status: the home folder once, not six full paths
+const WORKSPACE = { home: HOME, folders: Object.keys(DIRS).filter((k) => k !== 'home') };
 let firstRun = false;
 function ensureWorkspace() {
   if (!fs.existsSync(HOME)) firstRun = true;
@@ -94,6 +96,8 @@ function safeName(n) {
 }
 
 // ------------------------------------------------------------------ helpers
+// one console entry as a short line (repeats were folded when captured)
+const logLine = (l) => `[${l.level}] ${String(l.text).slice(0, 300)}${l.repeat ? ` (×${l.repeat})` : ''}`;
 const text = (obj) => ({ content: [{ type: 'text', text: typeof obj === 'string' ? obj : JSON.stringify(obj) }] });
 // for unexpected errors raised inside Entry's page (not our own "fail()" messages) append where it happened
 const errorResult = (e) => {
@@ -391,7 +395,14 @@ function batchTool(server, name, description, schema, batchKey, one) {
           results.push(await one(single.parse(list[i])));
         } catch (e) {
           failed++;
-          results.push({ i, error: issueText(e) });
+          const msg = issueText(e);
+          // Entry is busy (dialog, reload) or gone: the rest would fail the same way
+          if (/아직 준비되지 않았습니다|연결이 끊어졌습니다|CDP not connected/.test(msg)) {
+            return text({ done: i - failed + 1, failed, results, stopped: { i, error: msg, note: `남은 ${list.length - i}개는 하지 않았습니다.` } });
+          }
+          // the same error again (e.g. a name that does not exist): say so instead of repeating it
+          const same = results.find((r) => r.error === msg);
+          results.push(same ? { i, error: `i:${same.i}과 같은 오류` } : { i, error: msg });
         }
       }
       return text({ done: list.length - failed, failed, results });
@@ -592,11 +603,22 @@ function uploadSounds(absPaths) {
   });
 }
 
+// hidden tab / minimized window: the browser slows or stops Entry's engine timer and drawing.
+// Offline too (Entry launched by entry_launch runs with background throttling off, but drawing still stops).
 async function onlineVisibility() {
-  if (!isOnline()) return null;
   try {
     const v = await cdp.evaluate('document.visibilityState');
-    return v === 'visible' ? null : `엔트리 탭이 화면에 보이지 않는 상태(${v})라 크롬이 실행을 멈추거나 느리게 할 수 있습니다. 엔트리 탭을 앞에 띄워 두라고 사용자에게 알려 주세요.`;
+    if (v === 'visible') return null;
+    let fps = null;
+    try {
+      fps = await cdp.call('measureFps', 600);
+    } catch (e) {}
+    // hidden but running at full speed (Entry started by entry_launch with background throttling off): nothing to warn about
+    if (typeof fps === 'number' && fps >= 50) return null;
+    const speed = typeof fps === 'number' ? ` 지금 엔진이 초당 약 ${fps}프레임으로 돕니다(보통 60).` : '';
+    return isOnline()
+      ? `엔트리 탭이 화면에 보이지 않는 상태(${v})라 크롬이 실행을 멈추거나 느리게 할 수 있습니다.${speed} 엔트리 탭을 앞에 띄워 두라고 사용자에게 알려 주세요.`
+      : `엔트리 창이 최소화되거나 가려진 상태(${v})라 실행이 느려지거나 화면 그리기가 멈출 수 있습니다.${speed} 창을 앞에 띄워 두거나, 정확히 확인하려면 entry_run(step)으로 프레임을 직접 넘기세요.`;
   } catch (e) {
     return null;
   }
@@ -737,7 +759,7 @@ tool(
     if (!st.ready) {
       // still blocked (e.g. by a dialog): report it instead of reading the project of a half-loaded app
       const modal = st.modal || (await cdp.call('findModal').catch(() => null));
-      return text({ connected: true, ready: false, modal, notes, message: '엔트리가 아직 준비되지 않았습니다.' + (modal ? ' 화면에 대화상자가 열려 있습니다.' : ' 잠시 후 entry_status로 다시 확인하세요.'), workspace: Object.assign({ createdNow: firstRun }, DIRS) });
+      return text({ connected: true, ready: false, modal, notes, message: '엔트리가 아직 준비되지 않았습니다.' + (modal ? ' 화면에 대화상자가 열려 있습니다.' : ' 잠시 후 entry_status로 다시 확인하세요.'), workspace: Object.assign({ createdNow: firstRun }, WORKSPACE) });
     }
     // open the file only now that Entry is ready (opening earlier hits a half-loaded app)
     if (openPath) {
@@ -745,11 +767,11 @@ tool(
       notes.push('파일 열기: ' + openPath);
     }
     const summary = await cdp.call('summary', { brief: true });
-    return text({ connected: true, ready: st.ready, notes, workspace: Object.assign({ createdNow: firstRun }, DIRS), project: summary });
+    return text({ connected: true, ready: st.ready, notes, workspace: Object.assign({ createdNow: firstRun }, WORKSPACE), project: summary });
   }
 );
 
-const INCLUDE = z.array(z.enum(['variables', 'lists', 'messages', 'functions', 'watermark', 'all'])).optional().describe('요약에 더 넣을 것: variables(값 포함), lists(앞 50개), messages, functions, watermark, all');
+const INCLUDE = z.array(z.enum(['variables', 'lists', 'messages', 'functions', 'watermark', 'all'])).optional().describe('요약에 더 넣을 것: variables(값 포함), lists(앞 10개), messages, functions, watermark, all');
 tool(
   server,
   'entry_status',
@@ -759,15 +781,15 @@ tool(
     const port = await cdp.isPortOpen();
     if (!port) {
       if (isOnline()) {
-        return text({ mode: 'online', connected: false, extensionConnected: hub.connected, workspace: DIRS, hint: hub.connected ? "엔트리 작업 화면 탭이 없거나 확장에서 AI 조작이 꺼져 있습니다. entry_launch(target='online')을 호출하세요." : "Chrome 확장 'Entry MCP 연결'이 연결돼 있지 않습니다. entry_launch(target='online')을 호출하세요." });
+        return text({ mode: 'online', connected: false, extensionConnected: hub.connected, workspace: WORKSPACE, hint: hub.connected ? "엔트리 작업 화면 탭이 없거나 확장에서 AI 조작이 꺼져 있습니다. entry_launch(target='online')을 호출하세요." : "Chrome 확장 'Entry MCP 연결'이 연결돼 있지 않습니다. entry_launch(target='online')을 호출하세요." });
       }
-      return text({ mode: 'offline', connected: false, entryRunning: await isEntryProcessRunning(), onlineExtensionConnected: hub.connected || undefined, workspace: DIRS, hint: 'entry_launch를 호출하세요.' + (hub.connected ? " (온라인 엔트리 확장이 연결돼 있으니 온라인으로 작업하려면 entry_launch(target='online'))" : '') });
+      return text({ mode: 'offline', connected: false, entryRunning: await isEntryProcessRunning(), onlineExtensionConnected: hub.connected || undefined, workspace: WORKSPACE, hint: 'entry_launch를 호출하세요.' + (hub.connected ? " (온라인 엔트리 확장이 연결돼 있으니 온라인으로 작업하려면 entry_launch(target='online'))" : '') });
     }
     await ensureConnected();
     const ready = await cdp.call('isReady');
     const modal = await cdp.call('findModal');
     const summary = ready ? await cdp.call('summary', { brief: true, include, scene }) : null;
-    const out = { mode: isOnline() ? 'online' : 'offline', connected: true, ready, modal, workspace: DIRS, project: summary };
+    const out = { mode: isOnline() ? 'online' : 'offline', connected: true, ready, modal, workspace: WORKSPACE, project: summary };
     if (isOnline()) {
       const tab = onlineCdp.tab || {};
       out.tab = { title: tab.title, url: tab.url };
@@ -801,9 +823,10 @@ tool(
     json_path: z.string().optional(),
     prune: z.boolean().optional().describe('save: 안 쓰는 파일을 백업 폴더로 옮긴 뒤 저장'),
     first_scene: z.boolean().optional().describe('save: 첫 장면을 선택한 상태로 저장 (기본 true)'),
+    scene: z.string().optional().describe('save: 이 장면(이름)을 선택한 상태로 저장. 온라인은 이 장면 무대가 작품 썸네일 (기본은 첫 장면)'),
     restore_values: z.boolean().optional().describe('save: 테스트로 바뀐 변수/리스트 값을 연 때의 값으로 되돌린 뒤 저장'),
   },
-  async ({ action, path: p, name, empty, json, json_path, prune, first_scene, restore_values }) => {
+  async ({ action, path: p, name, empty, json, json_path, prune, first_scene, scene, restore_values }) => {
     if (action === 'new' && isOnline()) {
       // a fresh /ws/new tab: the work in the current tab (maybe an already saved online project) stays untouched
       await ensureConnected();
@@ -841,7 +864,7 @@ tool(
     }
     if (action === 'save' && isOnline()) {
       if (p) throw new Error('온라인 엔트리는 파일(path)이 아니라 엔트리 서버에 저장합니다. path 없이 호출하세요.');
-      const r = await bridgeT(90000, 'onlineSave', name || undefined);
+      const r = await bridgeT(90000, 'onlineSave', name || undefined, scene || undefined);
       r.aiNotice = {
         tellUser: '공유할 때는 작품 설명 맨 위처럼 잘 보이는 곳에 AI를 활용했다고 밝혀 달라고 사용자에게 알려 주세요(세션당 한 번이면 충분합니다).',
         example: '이 작품은 생성형 AI를 활용해 만들었습니다. (Entry MCP 사용)',
@@ -871,7 +894,7 @@ tool(
       }
       const refs = await bridge('checkRefs').catch(() => null);
       const oldSize = fs.existsSync(abs) ? fs.statSync(abs).size : 0;
-      const r = await bridgeT(fileTimeout(oldSize + 50 * 1048576), 'saveEnt', abs, name, { firstScene: first_scene !== false, restoreValues: !!restore_values });
+      const r = await bridgeT(fileTimeout(oldSize + 50 * 1048576), 'saveEnt', abs, name, { firstScene: first_scene !== false, scene: scene || undefined, restoreValues: !!restore_values });
       const stat = fs.existsSync(abs) ? fs.statSync(abs) : null;
       const out = Object.assign({}, r, { bytes: stat ? stat.size : 0, mb: stat ? Math.round((stat.size / 1048576) * 10) / 10 : 0, modified: stat ? stat.mtime.toISOString() : null });
       if (pruned) out.pruned = pruned;
@@ -1003,7 +1026,8 @@ batchTool(
     name: z.string().optional(),
     text: z.string().optional(),
     scene: z.string().optional(),
-    props: ObjectProps.optional(),
+    // same shape as entry_update_object's props; not repeated here (the tool list is resent every turn)
+    props: z.record(z.string(), z.any()).optional().describe('entry_update_object의 props와 같은 형식 (x, y, size, rotation, direction, visible, layer, 글상자 text·fontSize·color 등)'),
   },
   'objects',
   async ({ source, asset_id, asset_name, image_paths, name, text: tx, scene, props = {} }) => {
@@ -1366,9 +1390,10 @@ tool(
     "{variable:'단계', op:'==', value:3} (op: == != > >= < <= contains, 오브젝트 지역 변수는 object 추가) / {list:'목록', op:'>=', value:5}(길이) / {list:'목록', value:'사과'}(포함) / {object:'주인공', prop:'x'|'y'|'size'|'direction'|'rotation'|'visible'|'picture'|'text'|'saying'|'clones', op, value} / {scene:'결과'} / {engine:'stop'} / {answer_waiting:true} / {sound_played:'소리이름'}",
     '결과의 until.met(조건 만족 여부), ms(걸린 시간), values(그때 값)를 확인하세요. 작품이 멈추면 바로 끝납니다. sounds=true면 이번 실행에서 재생된 소리 기록도 줍니다.',
     '에러/경고 로그는 항상 포함됩니다. 토큰 절약을 위해 screenshot/state는 기본 false — 눈으로 확인해야 할 때만 screenshot=true, 변수/오브젝트 값이 필요할 때만 state=true로 켜세요.',
+    "테스트 실행은 기본으로 음소거(mute)하고, 정지하면(사용자가 멈춰도) 소리가 돌아옵니다. 사용자가 소리를 들으며 해 볼 실행은 mute=false. action='step'은 실행 중인 작품을 일시정지하고 frames만큼 프레임을 직접 넘깁니다(창이 가려져 엔진이 느릴 때, 특정 순간을 찍을 때. 기다리기 블록도 한 프레임씩 흐름). 다시 돌리려면 action='resume'.",
   ].join('\n'),
   {
-    action: z.enum(['start', 'stop', 'restart', 'wait']),
+    action: z.enum(['start', 'stop', 'restart', 'wait', 'step', 'resume']),
     scene: z.string().optional().describe("시작할 장면 이름 (기본: 첫 장면, 'current': 지금 선택된 장면)"),
     wait_ms: z.number().int().optional(),
     until: z.union([z.record(z.string(), z.any()), z.array(z.record(z.string(), z.any()))]).optional().describe('기다릴 조건 (설명 참고)'),
@@ -1377,11 +1402,13 @@ tool(
     sounds: z.boolean().optional().describe('이번 실행에서 재생된 소리 기록 포함'),
     screenshot: z.boolean().optional(),
     state: z.boolean().optional(),
+    mute: z.boolean().optional().describe('start/restart: 테스트 소리 끄기 (기본 true)'),
+    frames: z.number().int().optional().describe('step: 넘길 프레임 수 (기본 1, 최대 600)'),
   },
-  async ({ action, scene, wait_ms = 1000, until, until_any, timeout_ms, sounds = false, screenshot = false, state = false }) => {
+  async ({ action, scene, wait_ms = 1000, until, until_any, timeout_ms, sounds = false, screenshot = false, state = false, mute = true, frames }) => {
     await ensureConnected();
     await sleep(50);
-    const logStart = cdp.logs.length;
+    const logStart = cdp.markLogs();
     const bridgeLogStart = await cdp.call('isReady').then(() => cdp.evaluate('window.__entryMcp.logs.length'));
     const res = {};
     if (action === 'stop' || action === 'restart') {
@@ -1389,10 +1416,14 @@ tool(
       if (s.restoredValues) res.restoredValues = s.restoredValues;
     }
     if (action === 'start' || action === 'restart') {
+      if (await bridge('testMute', mute !== false)) res.muted = true;
       const r = await bridge('run', { scene });
       if (r.scene) res.scene = r.scene;
     }
-    if (action !== 'stop') {
+    if (action === 'resume') res.resumed = (await bridge('resumeRun')) === 'run';
+    if (action === 'step') {
+      res.step = await bridge('stepFrames', frames || 1);
+    } else if (action !== 'stop') {
       if (until) res.until = await waitUntilLoop(until, until_any, timeout_ms);
       else if (wait_ms > 0) await sleep(Math.min(wait_ms, 60000));
     }
@@ -1402,8 +1433,8 @@ tool(
     if (state) Object.assign(res, await bridge('runtimeState'));
     const logs = cdp.logs.slice(logStart).filter((l) => /error|exception/i.test(l.level) && Date.now() - l.t < 120000);
     const toasts = await cdp.evaluate(`window.__entryMcp.logs.slice(${bridgeLogStart})`);
-    if (logs.length || (toasts && toasts.length)) res.logs = [...(toasts || []), ...logs].slice(-30);
-    if (action !== 'stop') {
+    if (logs.length || (toasts && toasts.length)) res.logs = [...(toasts || []), ...logs].map(logLine).slice(-30);
+    if (action !== 'stop' && action !== 'step') {
       const vis = await onlineVisibility();
       if (vis) res.warning = vis;
     }
@@ -1481,8 +1512,16 @@ tool(
   server,
   'entry_find_usage',
   '이름으로 변수·리스트·신호·함수·모양·소리·오브젝트·장면을 쓰는 곳(오브젝트와 스레드 번호, 또는 함수 이름)을 찾습니다. 지우거나 이름을 바꾸거나 교체하기 전에 확인하세요. 같은 이름이 여러 종류에 있으면 kind로 좁히세요. 스레드 번호는 entry_get_script의 thread와 같습니다.',
-  { name: z.string(), kind: z.enum(['variable', 'list', 'message', 'function', 'picture', 'sound', 'object', 'scene']).optional() },
-  async ({ name, kind }) => text(await bridge('findUsage', name, kind))
+  {
+    name: z.string().optional(),
+    kind: z.enum(['variable', 'list', 'message', 'function', 'picture', 'sound', 'object', 'scene']).optional(),
+    unused: z.boolean().optional().describe('true: 이름 대신 작품 전체에서 안 쓰는 변수·리스트·신호·함수(쓰기만 하는 변수, 보내기만/받기만 하는 신호, 호출 없는 함수 포함)를 찾기'),
+  },
+  async ({ name, kind, unused }) => {
+    if (unused) return text(await bridge('unusedData'));
+    if (!name) throw new Error('name이 필요합니다 (작품 전체의 안 쓰는 것을 찾으려면 unused:true).');
+    return text(await bridge('findUsage', name, kind));
+  }
 );
 
 tool(
@@ -1501,10 +1540,10 @@ tool(
   },
   async (a) => {
     await ensureConnected();
-    const logStart = cdp.logs.length;
+    const logStart = cdp.markLogs();
     const res = await bridgeT(Math.min(Number(a.duration_ms) || 2000, 30000) + 60000, 'watch', a);
     const logs = cdp.logs.slice(logStart).filter((l) => /error|exception/i.test(l.level));
-    if (logs.length) res.logs = logs.slice(-10).map((l) => `[${l.level}] ${l.text}`.slice(0, 300));
+    if (logs.length) res.logs = logs.slice(-10).map(logLine);
     const vis = await onlineVisibility();
     if (vis) res.warning = vis;
     return text(res);
@@ -1599,26 +1638,61 @@ tool(server, 'entry_logs', '엔트리 앱의 콘솔 로그/예외/토스트 경�
   await ensureConnected();
   await cdp.call('isReady');
   const toasts = await cdp.evaluate('window.__entryMcp.logs.slice(-50)');
-  let logs = cdp.logs.slice(-100);
+  let logs = cdp.logs;
   if (errors_only) logs = logs.filter((l) => /error|exception|warn/i.test(l.level));
-  const r = { toasts, console: logs.map((l) => `[${l.level}] ${l.text}`) };
+  // newest 40 (each up to 500 chars); repeats were folded into one line when captured
+  const r = { toasts: (toasts || []).map(logLine), console: logs.slice(-40).map((l) => `[${l.level}] ${l.text.slice(0, 500)}${l.repeat ? ` (×${l.repeat})` : ''}`) };
+  if (logs.length > 40) r.older = logs.length - 40;
+  if (cdp.noise) r.ignored = `엔트리 페이지가 스스로 찍는 메시지 ${cdp.noise}개는 뺐습니다`;
   if (clear) {
     cdp.logs = [];
+    cdp.noise = 0;
+    cdp.foldFloor = 0;
     await cdp.evaluate('window.__entryMcp.logs.length=0');
   }
   return text(r);
 });
 
+// entry_eval_js runs as a job inside the page. A slow script is not reported as failed while it keeps
+// running (a retry would apply the same change twice), and a second script waits for the first.
+const JOB_LOCK_MS = 10 * 60 * 1000; // a job running longer than this is taken as hung and no longer blocks
 tool(
   server,
   'entry_eval_js',
-  '고급: 엔트리 렌더러에서 JavaScript를 직접 실행합니다(전역 Entry 객체, window.__entryMcp 헬퍼 사용 가능). async 함수 본문으로 실행되며 return 값이 JSON으로 반환됩니다. 다른 도구로 불가능한 경우에만 사용하세요(실행 중 값을 시간에 따라 지켜보는 반복문은 entry_watch로).',
-  { code: z.string() },
-  async ({ code }) => {
+  '고급: 엔트리 렌더러에서 JavaScript를 직접 실행합니다(전역 Entry 객체, window.__entryMcp 헬퍼 사용 가능). async 함수 본문으로 실행되며 return 값이 JSON으로 반환됩니다. 다른 도구로 불가능한 경우에만 사용하세요(실행 중 값을 시간에 따라 지켜보는 반복문은 entry_watch로). 오래 걸리면(wait_ms, 기본 60초) 실패 대신 {job_id, state:"running"}을 돌려주니, 같은 코드를 다시 보내지 말고 job_id로 결과를 받으세요. 앞 작업이 끝나기 전에는 새 코드를 받지 않습니다.',
+  {
+    code: z.string().optional(),
+    job_id: z.string().optional().describe('아직 실행 중이던 작업의 결과 받기'),
+    wait_ms: z.number().int().optional().describe('결과를 기다릴 최대 시간 (기본 60000, 최대 110000)'),
+  },
+  async ({ code, job_id, wait_ms }) => {
     await ensureConnected();
     await cdp.call('isReady');
-    const r = await cdp.evaluate(`(async()=>{ ${code} })()`);
-    return text(r === undefined ? 'undefined' : r);
+    const wait = Math.max(500, Math.min(Number(wait_ms) || 60000, 110000));
+    let id = job_id;
+    if (!id) {
+      if (!code) throw new Error('code 또는 job_id가 필요합니다.');
+      const busy = await cdp.evaluate(`(()=>{const J=window.__mcpJobs||{};return Object.keys(J).find(k=>J[k].state==='running'&&Date.now()-J[k].t0<${JOB_LOCK_MS})||null})()`);
+      if (busy) throw new Error(`앞의 entry_eval_js 작업(${busy})이 아직 실행 중입니다. 같은 수정을 다시 보내지 말고 entry_eval_js {job_id:"${busy}"}로 끝날 때까지 기다리세요.`);
+      id = 'j' + Date.now().toString(36);
+      // a syntax error in the code fails right here, before any job exists
+      await cdp.evaluate(
+        `(()=>{const J=window.__mcpJobs=window.__mcpJobs||{};const j=J[${JSON.stringify(id)}]={state:'running',t0:Date.now()};(async()=>{ ${code}
+})().then(r=>{j.state='done';j.result=r;j.t1=Date.now()},e=>{j.state='error';j.error=String((e&&e.stack)||e);j.t1=Date.now()});return true})()`
+      );
+    }
+    const t0 = Date.now();
+    for (;;) {
+      const key = JSON.stringify(id);
+      const st = await cdp.evaluate(
+        `(()=>{const J=window.__mcpJobs||{};const j=J[${key}];if(!j)return {state:'missing'};if(j.state==='running')return {state:'running',ms:Date.now()-j.t0};delete J[${key}];return {state:j.state,result:j.result,error:j.error}})()`
+      );
+      if (st.state === 'missing') throw new Error(`작업 ${id}가 없습니다 (결과를 이미 받았거나, 페이지가 새로 열려 사라졌습니다).`);
+      if (st.state === 'done') return text(st.result === undefined ? 'undefined' : st.result);
+      if (st.state === 'error') throw new Error(String(st.error).slice(0, 1500));
+      if (Date.now() - t0 >= wait) return text({ job_id: id, state: 'running', ms: st.ms, note: '아직 실행 중입니다. 같은 코드를 다시 보내지 말고 entry_eval_js {job_id}로 결과를 받으세요.' });
+      await sleep(Math.min(500, 30 + (Date.now() - t0) / 8));
+    }
   }
 );
 

@@ -5,6 +5,20 @@ const path = require('path');
 
 const BRIDGE_SRC = fs.readFileSync(path.join(__dirname, 'bridge.js'), 'utf8');
 
+// console lines the Entry page prints on its own (start-up banner, TensorFlow kernel registration,
+// editor command echo, hardware socket probe): never about the project, only noise in entry_logs
+const NOISE = [
+  /^The kernel '[^']*' for backend '[^']*' is already registered/,
+  /^Platform browser has already been set/,
+  /^\s*%c/, // styled console banners (start-up logo, the site's "위험!" warning for developer tools)
+  /^\w+ backend was already registered/,
+  /^\[DEPRECATED\] atomFamily/,
+  /^commandType \d+ \w+$/,
+  /^(empty modelInfo|empty argument)$/,
+  /^this method is nothing to do/,
+  /^All hardware socket connection failed/,
+];
+
 class CdpClient {
   constructor(port) {
     this.port = port;
@@ -80,8 +94,28 @@ class CdpClient {
     }
   }
 
+  // start of a new section of the log (a run, an input): returns its index
+  markLogs() {
+    this.foldFloor = this.logs.length;
+    return this.logs.length;
+  }
+
   _pushLog(level, text) {
-    this.logs.push({ t: Date.now(), level, text: String(text).slice(0, 2000) });
+    text = String(text).slice(0, 2000);
+    // the page's own start-up chatter (playentry.org registers ~150 TensorFlow kernels, one warning each)
+    if (NOISE.some((re) => re.test(text))) {
+      this.noise = (this.noise || 0) + 1;
+      return;
+    }
+    // the same message again (an error thrown every frame): count it instead of keeping 500 copies
+    // (never into a line from before markLogs(): a new run must see its own errors)
+    const last = this.logs.length > (this.foldFloor || 0) ? this.logs[this.logs.length - 1] : null;
+    if (last && last.level === level && last.text === text) {
+      last.repeat = (last.repeat || 1) + 1;
+      last.t = Date.now();
+      return;
+    }
+    this.logs.push({ t: Date.now(), level, text });
     if (this.logs.length > 500) this.logs.splice(0, this.logs.length - 500);
   }
 

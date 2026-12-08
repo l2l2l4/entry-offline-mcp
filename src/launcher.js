@@ -105,7 +105,9 @@ function killEntry(platform = process.platform) {
 }
 
 function startEntry(exe, port, file) {
-  const args = [`--remote-debugging-port=${port}`, '--remote-allow-origins=*'];
+  // keep the engine running at full speed while the window is minimized or covered (tests, measurements);
+  // Chromium otherwise throttles the renderer's timers (Entry's engine is a setInterval)
+  const args = [`--remote-debugging-port=${port}`, '--remote-allow-origins=*', '--disable-renderer-backgrounding', '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows'];
   if (file) args.push(file);
   const child = spawn(exe, args, { detached: true, stdio: 'ignore', cwd: path.dirname(exe), windowsHide: false });
   child.unref();
