@@ -3,7 +3,7 @@
 // It defines window.__entryMcp, a helper layer on top of the Entry (entryjs) runtime.
 // It must be plain browser JS (no require / import).
 (function () {
-  const VERSION = 42;
+  const VERSION = 43;
   if (window.__entryMcp && window.__entryMcp.VERSION === VERSION) return;
 
   const M = { VERSION };
@@ -2409,6 +2409,107 @@
       st.waitingForAnswer = !!(Entry.stage.inputField && Entry.stage.inputField._isHidden === false);
     } catch (e) {}
     return st;
+  };
+
+  // ---------------------------------------------------------------- watch (sample values over time)
+  // Replaces hand-written eval_js polling loops: samples object props / variables / list lengths every interval
+  // and returns a short summary per item (numbers: first/last/min/max/biggest jump; others: values seen + order).
+  const WATCH_PROPS = {
+    x: (o) => o.entity.getX(),
+    y: (o) => o.entity.getY(),
+    size: (o) => o.entity.getSize(),
+    direction: (o) => o.entity.getDirection(),
+    rotation: (o) => o.entity.getRotation(),
+    visible: (o) => o.entity.getVisible(),
+    picture: (o) => (o.entity.picture && o.entity.picture.name) || null,
+    text: (o) => (o.objectType === 'textBox' ? o.entity.getText() : null),
+    saying: (o) => (o.entity.dialog && o.entity.dialog.message_ ? String(o.entity.dialog.message_) : ''),
+    clones: (o) => (o.clonedEntities ? o.clonedEntities.length : 0),
+  };
+  M.watch = async function (opts) {
+    opts = opts || {};
+    const clamp = (v, lo, hi, d) => Math.max(lo, Math.min(hi, Number.isFinite(Number(v)) ? Number(v) : d));
+    const dur = clamp(opts.duration_ms, 100, 30000, 2000);
+    const iv = clamp(opts.interval_ms, 16, 1000, 50);
+    const props = Array.isArray(opts.props) && opts.props.length ? opts.props : ['x', 'y', 'picture', 'visible'];
+    const badProp = props.filter((p) => !WATCH_PROPS[p]);
+    if (badProp.length) fail(`모르는 속성: ${badProp.join(', ')} (가능: ${Object.keys(WATCH_PROPS).join(', ')})`);
+    const findData = (list, n, kind) => {
+      const v = list.find((x) => dataLabel(x) === n) || list.find((x) => x.name_ === n);
+      if (!v) fail(`${kind} "${n}"가 없습니다.`);
+      return v;
+    };
+    const getters = [];
+    (opts.objects || []).forEach((n) => {
+      const o = M.findObject(n);
+      props.forEach((p) => getters.push([`${o.name}.${p}`, () => WATCH_PROPS[p](o)]));
+    });
+    (opts.variables || []).forEach((n) => {
+      const v = findData(vc().variables_, n, '변수');
+      getters.push([dataLabel(v), () => v.getValue()]);
+    });
+    (opts.lists || []).forEach((n) => {
+      const l = findData(vc().lists_, n, '리스트');
+      getters.push([dataLabel(l) + '.length', () => (l.array_ || []).length]);
+    });
+    if (!getters.length) fail('objects, variables, lists 중 하나 이상을 주세요.');
+    if (opts.start) await M.run({ scene: opts.scene });
+    const isNum = (v) => typeof v === 'number' || (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)));
+    const tr = getters.map(() => ({ n: 0, num: true, changes: 0, min: Infinity, max: -Infinity, step: 0, counts: new Map(), seq: [] }));
+    const t0 = performance.now();
+    let samples = 0;
+    let err = null;
+    for (;;) {
+      const t = Math.round(performance.now() - t0);
+      getters.forEach(([, g], i) => {
+        let v;
+        try {
+          v = g();
+        } catch (e) {
+          v = 'ERR:' + e.message;
+        }
+        const s = tr[i];
+        if (s.n === 0) s.first = v;
+        else if (String(v) !== String(s.last)) {
+          s.changes++;
+          if (isNum(v) && isNum(s.last)) s.step = Math.max(s.step, Math.abs(Number(v) - Number(s.last)));
+        }
+        if (s.n === 0 || String(v) !== String(s.last)) {
+          if (s.seq.length < 20) s.seq.push(`${typeof v === 'number' ? Math.round(v * 100) / 100 : v}@${t}`);
+        }
+        if (isNum(v)) {
+          s.min = Math.min(s.min, Number(v));
+          s.max = Math.max(s.max, Number(v));
+        } else s.num = false;
+        const k = String(v);
+        if (s.counts.has(k) || s.counts.size < 30) s.counts.set(k, (s.counts.get(k) || 0) + 1);
+        s.last = v;
+        s.n++;
+      });
+      samples++;
+      if (performance.now() - t0 >= dur) break;
+      if (opts.until_stop !== false && Entry.engine.state === 'stop' && samples > 1) {
+        err = '실행이 멈춰서 일찍 끝냄';
+        break;
+      }
+      await sleep(iv);
+    }
+    const r2 = (v) => (typeof v === 'number' ? Math.round(v * 100) / 100 : v);
+    const out = {};
+    getters.forEach(([key], i) => {
+      const s = tr[i];
+      if (s.num && typeof s.first !== 'boolean') {
+        const o = { first: r2(Number(s.first)), last: r2(Number(s.last)), min: r2(s.min), max: r2(s.max), changes: s.changes };
+        if (s.changes) o.maxStep = r2(s.step);
+        if (s.changes && s.changes < 20) o.timeline = s.seq;
+        out[key] = s.changes ? o : { value: r2(Number(s.first)), changes: 0 };
+      } else {
+        out[key] = s.changes ? { first: s.first, last: s.last, changes: s.changes, seen: Object.fromEntries(s.counts), timeline: s.seq } : { value: s.first, changes: 0 };
+      }
+    });
+    const res = { samples, ms: Math.round(performance.now() - t0), engine: Entry.engine.state, watch: out };
+    if (err) res.note = err;
+    return res;
   };
 
   // Entry runs from the scene selected in the editor. Start from the first scene unless told otherwise

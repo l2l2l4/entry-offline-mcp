@@ -34,7 +34,8 @@
 4. 데이터: `entry_data`로 변수(초기값, 무대 표시 여부/위치), 리스트(items), 신호. 이미 있는 리스트 내용 전체 교체는 `{kind:"list", action:"set", name, items:[...]}` (수천 칸도 가능).
    - 여러 사람이 같은 값을 쓰는 **실시간 변수/리스트**는 `real_time:true`(전역만), 서버에 값을 남기는 **공유 변수**는 `is_cloud:true`. 둘 다 엔트리 서버에 저장되므로 오프라인 앱에서는 실행 중 값이 바뀌지 않는다(실시간) — 이 부분은 오프라인에서 검증할 수 없으니 사용자에게 엔트리 웹에 올려 확인하라고 알린다.
 5. 코드: `entry_set_script` (python 또는 blocks). **결과의 warnings / created를 반드시 확인.**
-6. 검증: `entry_run` (스크린샷+상태) → `entry_input`(키/클릭/대답 입력) → `entry_runtime_state` → 문제 수정 반복
+   - **여러 개는 한 번에**: `entry_data {entries:[...]}`, `entry_add_object {objects:[...]}`, `entry_update_object {updates:[{object, props}, ...]}`, `entry_set_script {scripts:[{object, python}, ...]}`. 각 항목은 단일 호출 인자와 같은 형식이고, 실패한 항목만 `error`로 나온다. 도구를 한 번 부를 때마다 대화 전체를 다시 읽으므로 호출 수를 줄이는 것이 토큰을 가장 많이 아낀다.
+6. 검증: `entry_run` (스크린샷+상태) → `entry_input`(키/클릭/대답 입력) → `entry_runtime_state` / `entry_watch` → 문제 수정 반복
 7. `entry_project {action:"save"}` → 저장. 최종 화면은 `entry_screenshot {save_as}`로 남길 수 있음.
 
 ## 2-1. 온라인 엔트리 (playentry.org)
@@ -243,6 +244,7 @@ def when_make_clone():                # 복제본 생성 시
 - `entry_run start`는 편집기에서 어느 장면을 보고 있든 **첫 장면부터** 실행한다(실제 작품을 켠 것과 같음). 특정 장면부터 보려면 `scene:"장면 이름"`, 지금 장면 그대로는 `scene:"current"`.
 - 정지하면 실행 중 바뀐 변수·리스트 값은 실행 전 값으로 돌아간다(`restoredValues`로 알려 줌). 그래도 작품을 연 뒤 값이 바뀐 채 저장하려 하면 저장 결과의 `valuesChanged`로 알려 주니, 테스트 값이면 `restore_values:true`로 다시 저장한다. `entry_data`로 직접 바꾼 값은 의도한 값으로 본다.
 - 긴 결과 대신 필요한 값만: `entry_runtime_state {variables:["점수"], lists:["목록"], objects:["주인공"]}`(하나라도 주면 나머지 종류는 빠짐).
+- 움직임·모양 바뀜·값 변화를 **시간에 따라** 확인할 때는 `entry_eval_js`로 반복문을 짜지 말고 `entry_watch {start:true, objects:["공"], props:["x","y","picture"], variables:["점수"], duration_ms:3000}`. 숫자는 min/max/maxStep(한 번에 가장 크게 바뀐 양: 순간이동·떨림), 모양·글자는 나온 값별 횟수와 바뀐 순서(값@ms)로 요약된다.
 
 ## 8-1. 엔진 특성 (도구로 못 고침, 알고 피할 것)
 두 작품(「여우 시집가는 날」, 「메모리 다이브」)을 만들며 반복해서 시간을 쓴 것들이다.
@@ -295,4 +297,5 @@ def when_make_clone():                # 복제본 생성 시
 - `entry_scene`, `entry_object_op`(삭제/복제/선택), `entry_object_assets`(모양/소리 추가·삭제·이름변경·제자리 교체 `replace_picture`/`replace_sound`, wav→mp3 `convert_sounds`, 끊긴 참조 검사 `check_refs`)
 - `entry_project save`: 저장 뒤 .ent를 다시 읽어 `verify`(빠진 파일, 끊긴 블록 참조, 장면·오브젝트·모양·소리 수, 리스트, 안 쓰는 파일)를 돌려준다. `verify.ok`가 false면 내용을 확인할 것. 교체를 거듭한 작품은 `prune:true`로 저장하면 안 쓰는 옛 파일을 `backup\`으로 옮긴 뒤 저장해 파일이 작아진다. 저장할 때는 첫 장면을 선택한 상태로 저장한다(`first_scene:false`로 끔).
 - `entry_project export_json/import_json`: 원본 project JSON 직접 편집(고급)
+- `entry_watch`: 실행 중 값을 일정 시간 지켜보고 요약 (위 8 참고)
 - `entry_logs`, `entry_eval_js`: 디버깅용 (전역 `Entry`, `window.__entryMcp` 헬퍼)

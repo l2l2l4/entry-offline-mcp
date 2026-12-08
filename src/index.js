@@ -361,6 +361,42 @@ function tool(server, name, description, schema, handler) {
   });
 }
 
+// Batch: one call handles many items, each item being the tool's normal arguments. Every tool call re-sends the
+// whole conversation, so fewer calls save far more tokens than shorter results do.
+const BATCH_MAX = 50;
+const issueText = (e) => (e && Array.isArray(e.issues) ? e.issues.map((i) => (i.path && i.path.length ? i.path.join('.') + ': ' : '') + i.message).join('; ') : e && e.message ? e.message : String(e));
+function batchTool(server, name, description, schema, batchKey, one) {
+  const single = z.object(schema);
+  const loose = {};
+  for (const [k, s] of Object.entries(schema)) loose[k] = s.safeParse(undefined).success ? s : s.optional();
+  loose[batchKey] = z
+    .array(z.record(z.string(), z.any()))
+    .max(BATCH_MAX)
+    .optional()
+    .describe(`여러 개를 한 번에(각 항목 = 이 도구의 인자 형식, 최대 ${BATCH_MAX}개). 실패한 항목만 error로 표시하고 나머지는 계속합니다. 2개 이상이면 꼭 이것으로 한 번에 호출하세요(호출 수가 줄어 토큰 절약).`);
+  tool(server, name, description, loose, async (args) => {
+    const list = args[batchKey];
+    if (Array.isArray(list) && list.length) {
+      const results = [];
+      let failed = 0;
+      for (let i = 0; i < list.length; i++) {
+        try {
+          results.push(await one(single.parse(list[i])));
+        } catch (e) {
+          failed++;
+          results.push({ i, error: issueText(e) });
+        }
+      }
+      return text({ done: list.length - failed, failed, results });
+    }
+    const a = Object.assign({}, args);
+    delete a[batchKey];
+    const p = single.safeParse(a);
+    if (!p.success) throw new Error(issueText(p.error) + ` (여러 개는 ${batchKey}:[...]로)`);
+    return text(await one(p.data));
+  });
+}
+
 async function waitReady(timeoutMs = 40000) {
   const t0 = Date.now();
   let lastErr;
@@ -470,7 +506,8 @@ const server = new McpServer(
       'Entry(엔트리) 오프라인 앱을 직접 조작해 블록코딩/엔트리파이썬 작품을 만드는 도구입니다. ' +
       '처음에는 entry_guide를 읽고 entry_launch로 앱을 연결하세요. 새 작품을 만들 때의 흐름: entry_project(new) → entry_search_assets/entry_add_object로 오브젝트·배경 배치 → entry_data로 변수/리스트/신호 → ' +
       '(화면이 바뀌는 작품은 한 장면에 몰아넣지 말고 entry_scene add로 시작/게임/결과처럼 장면을 나누세요) → ' +
-      'entry_set_script(python 또는 blocks)로 코드 작성 → entry_run + entry_screenshot/entry_runtime_state/entry_input으로 실제 실행해 검증 → entry_project(save). ' +
+      'entry_set_script(python 또는 blocks)로 코드 작성 → entry_run + entry_screenshot/entry_runtime_state/entry_input/entry_watch로 실제 실행해 검증 → entry_project(save). ' +
+      '여러 개를 만들거나 바꿀 때는 entry_data(entries)·entry_add_object(objects)·entry_update_object(updates)·entry_set_script(scripts)로 한 번에 호출하세요(호출 수가 토큰을 가장 많이 씁니다). ' +
       '이미 만든 작품을 고칠 때는 entry_project(new)로 처음부터 다시 만들지 마세요(현재 작품이 사라집니다). 열려 있는 작품을 그대로 두거나 entry_project(open)으로 연 뒤, ' +
       '바뀐 오브젝트만 entry_update_object / entry_set_script / entry_object_assets / entry_data로 고치고 entry_project(save)하세요. ' +
       '새 작품을 만들거나 움직임·연출·화면을 다듬기 전에는 entry_guide(topic="style")도 한 번 읽고 따르세요(사람이 만든 작품을 분석한 스타일 지침). ' +
@@ -916,7 +953,7 @@ tool(
 );
 
 // ---- objects
-tool(
+batchTool(
   server,
   'entry_add_object',
   [
@@ -937,6 +974,7 @@ tool(
     scene: z.string().optional(),
     props: ObjectProps.optional(),
   },
+  'objects',
   async ({ source, asset_id, asset_name, image_paths, name, text: tx, scene, props = {} }) => {
     const p = Object.assign({}, props);
     if (name) p.name = name;
@@ -946,7 +984,7 @@ tool(
       if (!ref) throw new Error('asset_id 또는 asset_name이 필요합니다.');
       const sp = a.get('sprite', ref);
       if (!sp) throw new Error('라이브러리에서 찾을 수 없음: ' + ref + ' (entry_search_assets로 id 확인)');
-      return text(await bridge('addLibrarySprite', sp, p, scene));
+      return await bridge('addLibrarySprite', sp, p, scene);
     }
     if (source === 'image') {
       if (isOnline()) throw new Error(NO_UPLOAD_ONLINE);
@@ -955,23 +993,24 @@ tool(
       abs.forEach((x) => {
         if (!fs.existsSync(x)) throw new Error('파일 없음: ' + x);
       });
-      return text(await bridge('addImageObject', abs, name, p, scene));
+      return await bridge('addImageObject', abs, name, p, scene);
     }
     if (source === 'textbox') {
       const t = Object.assign({ text: tx !== undefined ? tx : props.text, name }, props);
       delete p.text;
-      return text(await bridge('addTextBox', t, p, scene));
+      return await bridge('addTextBox', t, p, scene);
     }
-    return text(await bridge('addEmptyObject', name, p, scene));
+    return await bridge('addEmptyObject', name, p, scene);
   }
 );
 
-tool(
+batchTool(
   server,
   'entry_update_object',
   '오브젝트 속성 변경(이름, x/y, 크기, 방향, 이동방향, 회전방식, 보이기, 현재 모양, 레이어 순서, 글상자 글자/글꼴/색 등). 실행 전 "초기 상태"를 정하는 용도입니다.',
   { object: z.string().describe('오브젝트 이름 또는 id'), props: ObjectProps },
-  async ({ object, props }) => text(await bridge('updateObject', object, props))
+  'updates',
+  ({ object, props }) => bridge('updateObject', object, props)
 );
 
 tool(
@@ -1099,7 +1138,7 @@ tool(
 );
 
 // ---- data
-tool(
+batchTool(
   server,
   'entry_data',
   [
@@ -1128,7 +1167,8 @@ tool(
     is_cloud: z.boolean().optional().describe('true면 클라우드 변수로 생성 (variable/slide만 해당)'),
     real_time: z.boolean().optional().describe('true면 실시간 변수/리스트로 생성 (variable/slide/list, 전역만). 오프라인에선 값이 바뀌지 않음'),
   },
-  async (a) => text(await bridge('dataOp', Object.assign({}, a, { newName: a.new_name, isCloud: a.is_cloud, isRealTime: a.real_time })))
+  'entries',
+  (a) => bridge('dataOp', Object.assign({}, a, { newName: a.new_name, isCloud: a.is_cloud, isRealTime: a.real_time }))
 );
 
 // ---- functions
@@ -1156,7 +1196,7 @@ tool(
 );
 
 // ---- scripts
-tool(
+batchTool(
   server,
   'entry_set_script',
   [
@@ -1174,12 +1214,13 @@ tool(
     mode: z.enum(['replace', 'append']).optional(),
     restore: z.string().optional().describe("백업에서 되돌리기: 'last' | 'list' | 백업 파일 이름"),
   },
+  'scripts',
   async ({ object, python, blocks, mode = 'replace', restore }) => {
     if (restore) {
       const cur = await bridge('scriptBackup', object);
       const files = scriptBackups(cur);
       if (restore === 'list') {
-        return text({
+        return {
           object: cur.name,
           folder: SCRIPT_BACKUP,
           backups: files
@@ -1192,7 +1233,7 @@ tool(
               } catch (e) {}
               return { file: f, blocks };
             }),
-        });
+        };
       }
       let file;
       if (restore === 'last') {
@@ -1206,7 +1247,7 @@ tool(
       const r = await bridge('loadRawScript', object, data.threads);
       r.restoredFrom = path.basename(file);
       if (before) r.backupOfReplaced = path.basename(before);
-      return text(r);
+      return r;
     }
     if (python === undefined && blocks === undefined) throw new Error('python 또는 blocks 중 하나가 필요합니다.');
     let backup = null;
@@ -1224,7 +1265,7 @@ tool(
       throw e;
     }
     if (backup) r.backup = path.basename(backup);
-    return text(r);
+    return r;
   }
 );
 
@@ -1406,6 +1447,30 @@ tool(
 
 tool(
   server,
+  'entry_watch',
+  "실행 중 값을 일정 시간 지켜봅니다(entry_eval_js로 반복문을 짜거나 runtime_state를 여러 번 부르는 대신 사용). objects의 props(기본 x,y,picture,visible / 가능: x,y,size,direction,rotation,visible,picture,text,saying,clones), variables 값, lists 길이를 interval_ms마다 duration_ms 동안 기록해 항목별로 요약합니다: 숫자는 first/last/min/max/changes/maxStep(한 번에 가장 크게 바뀐 양 — 순간이동·떨림 확인), 그 밖은 나온 값별 횟수(seen)와 바뀐 순서(timeline: 값@ms). start=true면 실행을 시작하고 바로 지켜봅니다. 실행이 멈추면 일찍 끝납니다.",
+  {
+    objects: z.array(z.string()).optional(),
+    props: z.array(z.string()).optional(),
+    variables: z.array(z.string()).optional(),
+    lists: z.array(z.string()).optional(),
+    duration_ms: z.number().int().optional().describe('기본 2000, 최대 30000'),
+    interval_ms: z.number().int().optional().describe('기본 50, 16~1000'),
+    start: z.boolean().optional(),
+    scene: z.string().optional().describe('start=true일 때 시작할 장면'),
+  },
+  async (a) => {
+    await ensureConnected();
+    const logStart = cdp.logs.length;
+    const res = await bridgeT(Math.min(Number(a.duration_ms) || 2000, 30000) + 60000, 'watch', a);
+    const logs = cdp.logs.slice(logStart).filter((l) => /error|exception/i.test(l.level));
+    if (logs.length) res.logs = logs.slice(-10).map((l) => `[${l.level}] ${l.text}`.slice(0, 300));
+    return text(res);
+  }
+);
+
+tool(
+  server,
   'entry_input',
   [
     '실행 중인 작품에 사용자 입력을 보냅니다(게임 테스트용). events를 순서대로 실행.',
@@ -1505,7 +1570,7 @@ tool(server, 'entry_logs', '엔트리 앱의 콘솔 로그/예외/토스트 경�
 tool(
   server,
   'entry_eval_js',
-  '고급: 엔트리 렌더러에서 JavaScript를 직접 실행합니다(전역 Entry 객체, window.__entryMcp 헬퍼 사용 가능). async 함수 본문으로 실행되며 return 값이 JSON으로 반환됩니다. 다른 도구로 불가능한 경우에만 사용하세요.',
+  '고급: 엔트리 렌더러에서 JavaScript를 직접 실행합니다(전역 Entry 객체, window.__entryMcp 헬퍼 사용 가능). async 함수 본문으로 실행되며 return 값이 JSON으로 반환됩니다. 다른 도구로 불가능한 경우에만 사용하세요(실행 중 값을 시간에 따라 지켜보는 반복문은 entry_watch로).',
   { code: z.string() },
   async ({ code }) => {
     await ensureConnected();
