@@ -81,7 +81,7 @@ function safeName(n) {
 }
 
 // ------------------------------------------------------------------ helpers
-const text = (obj) => ({ content: [{ type: 'text', text: typeof obj === 'string' ? obj : JSON.stringify(obj, null, 1) }] });
+const text = (obj) => ({ content: [{ type: 'text', text: typeof obj === 'string' ? obj : JSON.stringify(obj) }] });
 // for unexpected errors raised inside Entry's page (not our own "fail()" messages) append where it happened
 const errorResult = (e) => {
   let msg = e && e.message ? e.message : String(e);
@@ -936,7 +936,7 @@ tool(
     const logs = cdp.logs.slice(logStart).filter((l) => /error|exception/i.test(l.level) && Date.now() - l.t < 120000);
     const toasts = await cdp.evaluate(`window.__entryMcp.logs.slice(${bridgeLogStart})`);
     if (logs.length || (toasts && toasts.length)) res.logs = [...(toasts || []), ...logs].slice(-30);
-    content.push({ type: 'text', text: JSON.stringify(res, null, 1) });
+    content.push({ type: 'text', text: JSON.stringify(res) });
     if (screenshot) content.push(await stageScreenshot('stage'));
     return { content };
   }
@@ -1013,7 +1013,7 @@ tool(
     const content = [];
     const res = { done };
     if (state) res.state = await bridge('runtimeState');
-    content.push({ type: 'text', text: JSON.stringify(res, null, 1) });
+    content.push({ type: 'text', text: JSON.stringify(res) });
     if (screenshot) content.push(await stageScreenshot('stage'));
     return { content };
   }
