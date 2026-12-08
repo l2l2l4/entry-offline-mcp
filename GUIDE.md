@@ -230,12 +230,12 @@ def when_make_clone():                # 복제본 생성 시
 - 참고 수치: DDA 레이캐스팅 48열 ≈ 16~20 FPS, 2-4-4-1 신경망 역전파 학습 ≈ 초당 60에포크(XOR).
 
 ## 8. 실행 검증 요령
-- `entry_run {action:"start", wait_ms}` → 스크린샷 + 변수/오브젝트 상태 + 에러 로그. 항상 실제로 돌려보고 확인할 것.
+- `entry_run {action:"start", wait_ms}` → 에러 로그(+ `screenshot:true`면 무대 스크린샷, `state:true`면 변수/오브젝트 상태. 둘 다 기본은 꺼짐). 항상 실제로 돌려보고 확인할 것.
 - **시간 대신 조건을 기다린다**: `entry_run {action:"start", until:{variable:"단계", value:3}, timeout_ms:20000}`. 이미 실행 중이면 `action:"wait"`. 조건은 변수(`op`: == != > >= < <= contains), 리스트 길이·포함, 오브젝트 속성(`{object, prop:"x"|"y"|"visible"|"picture"|"saying"|"clones"...}`), `{scene}`, `{engine:"stop"}`, `{answer_waiting:true}`, `{sound_played:"이름"}`. 배열은 모두 만족(`until_any:true`면 하나라도). 결과의 `until.met`·`ms`·`values`를 본다. 엔트리 안에서 약 10ms마다 확인하므로 긴 테스트도 끊기지 않는다(최대 10분).
 - `entry_input`: `{"type":"key","key":"right","duration_ms":500}`(누르고 있기), `{"type":"click","x":0,"y":0}`(무대 좌표), `{"type":"text","text":"답"}`(묻고 기다리기 대답), `{"type":"wait","ms":300}`, `{"type":"wait_until","until":{...}}`, `{"type":"signal","name":"신호"}`(신호 직접 보내기), `{"type":"object_click","object":"버튼"}`(좌표와 상관없이 그 오브젝트 클릭).
 - `entry_input` 결과의 `received`에 입력마다 실제로 시작된 스크립트(`오브젝트: 이벤트`)가 나온다. 비어 있으면 그 입력을 받는 코드가 없는 것이다(키 이름이 다르거나 실행 중이 아님). 클릭이 앞 레이어의 다른 오브젝트에 갔는지도 여기서 보인다. '키가 눌러져 있는가' 같은 판단 블록은 이벤트가 아니라서 나오지 않는다.
 - 엔트리는 편집기의 글 입력칸에 포커스가 있으면 '키를 눌렀을 때'를 무시한다('키가 눌러져 있는가'는 동작). `entry_input`이 시작 전에 포커스를 풀어 준다(`focusReleased`).
-- 상태의 `clones`(복제본 수), `saying`(말풍선), `picture`, `visible`, 변수·리스트 값으로 로직 검증.
+- 상태의 `clones`(복제본 수), `saying`(말풍선), `picture`, `visible`, 변수·리스트 값으로 로직 검증. 실행 중에 이름 없이 받은 상태는 실행 시작 때와 **달라진** 변수·리스트만 보여 주고 나머지는 `unchanged`에 개수만 적는다(소수는 넷째 자리까지, 리스트는 앞 30개). 바뀌지 않은 값도 봐야 하면 `entry_runtime_state`에 이름을 지정한다.
 - **움직임·깜박임·전환은 프레임 시트로**: 실행 중에 `entry_screenshot {frames:8, interval_ms:100}` → 여러 장을 한 PNG에 모아(칸마다 번호와 ms) `screenshots\`에 저장하고 이미지로 돌려준다. 한 프레임 단위는 `interval_ms:16`.
 - **소리가 실제로 났는지**: `entry_runtime_state {sounds:true}`(또는 `entry_run`의 `sounds:true`) → 이번 실행에서 재생한 소리(시작부터 ms, 성공 `ok`), 모든 소리 멈춤(`stopAll`), 로드 안 된 소리(`notLoaded`). 같은 소리를 끝나기 전에 다시 틀면 `ok:false`로 나온다(§8-1).
 - 무대 스크린샷은 캡처 직전에 무대를 강제로 다시 그려서 찍으므로, 엔트리 창이 가려져 있거나 최소화돼 있어도 현재 상태가 찍힌다. 그래도 로직은 `entry_runtime_state` 값으로 함께 확인하는 것이 정확하다.

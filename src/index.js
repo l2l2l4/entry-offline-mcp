@@ -94,7 +94,7 @@ function safeName(n) {
 }
 
 // ------------------------------------------------------------------ helpers
-const text = (obj) => ({ content: [{ type: 'text', text: typeof obj === 'string' ? obj : JSON.stringify(obj, null, 1) }] });
+const text = (obj) => ({ content: [{ type: 'text', text: typeof obj === 'string' ? obj : JSON.stringify(obj) }] });
 // for unexpected errors raised inside Entry's page (not our own "fail()" messages) append where it happened
 const errorResult = (e) => {
   let msg = e && e.message ? e.message : String(e);
@@ -1326,7 +1326,7 @@ tool(
       const vis = await onlineVisibility();
       if (vis) res.warning = vis;
     }
-    content.push({ type: 'text', text: JSON.stringify(res, null, 1) });
+    content.push({ type: 'text', text: JSON.stringify(res) });
     if (screenshot) content.push(await stageScreenshot('stage'));
     return { content };
   }
@@ -1364,7 +1364,7 @@ tool(
       if (fr.engine !== 'run') info.note = (info.note ? info.note + ' ' : '') + '작품이 실행 중이 아니라서 같은 화면이 반복됩니다.';
       const vis = await onlineVisibility();
       if (vis) info.warning = vis;
-      return { content: [{ type: 'text', text: JSON.stringify(info, null, 1) }, { type: 'image', data: fr.png, mimeType: 'image/png' }] };
+      return { content: [{ type: 'text', text: JSON.stringify(info) }, { type: 'image', data: fr.png, mimeType: 'image/png' }] };
     }
     const img = await stageScreenshot(target);
     const content = [img];
@@ -1482,7 +1482,7 @@ tool(
     const vis = await onlineVisibility();
     if (vis) res.warning = vis;
     if (state) res.state = await bridge('runtimeState');
-    content.push({ type: 'text', text: JSON.stringify(res, null, 1) });
+    content.push({ type: 'text', text: JSON.stringify(res) });
     if (screenshot) content.push(await stageScreenshot('stage'));
     return { content };
   }

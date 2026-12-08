@@ -3,7 +3,7 @@
 // It defines window.__entryMcp, a helper layer on top of the Entry (entryjs) runtime.
 // It must be plain browser JS (no require / import).
 (function () {
-  const VERSION = 41;
+  const VERSION = 42;
   if (window.__entryMcp && window.__entryMcp.VERSION === VERSION) return;
 
   const M = { VERSION };
@@ -2350,20 +2350,40 @@
       scene: Entry.scene.selectedScene && Entry.scene.selectedScene.name,
       timer: Entry.engine.projectTimer ? Entry.engine.projectTimer.getValue && Entry.engine.projectTimer.getValue() : undefined,
     };
+    // token saving: numbers are shown to 4 decimals; with no filter while running, only values changed since
+    // the run started are listed (the rest are counted in `unchanged`), lists are cut to 30 items
+    const r4 = (n) => {
+      if (typeof n === 'number') return Number.isInteger(n) ? n : Math.round(n * 1e4) / 1e4;
+      // Entry keeps computed values as strings ("0.864197523"): shorten long decimals, keep the string type
+      if (typeof n === 'string' && /^-?\d+\.\d{5,}$/.test(n)) return String(Math.round(Number(n) * 1e4) / 1e4);
+      return n;
+    };
+    const snap = !anyFilter && Entry.engine.state !== 'stop' ? M._runSnap : null;
+    let unchanged = 0;
     if (want('variables')) {
       st.variables = {};
       vc().variables_.forEach((v) => {
+        if (!anyFilter && v.name_ === WM.varName) return;
         const key = v.object_ ? `${(M.findObject(v.object_, { optional: true }) || {}).name}.${v.name_}` : v.name_;
-        if (match('variables', key, v.name_)) st.variables[key] = v.getValue();
+        if (!match('variables', key, v.name_)) return;
+        const cur = v.getValue();
+        if (snap && Object.prototype.hasOwnProperty.call(snap.vars, v.id_) && String(cur) === String(snap.vars[v.id_])) return void unchanged++;
+        st.variables[key] = r4(cur);
       });
     }
     if (want('lists')) {
       st.lists = {};
       vc().lists_.forEach((v) => {
         const key = v.object_ ? `${(M.findObject(v.object_, { optional: true }) || {}).name}.${v.name_}` : v.name_;
-        if (match('lists', key, v.name_)) st.lists[key] = (v.array_ || []).map((d) => d.data).slice(0, Array.isArray(opts.lists) ? 1000 : 100);
+        if (!match('lists', key, v.name_)) return;
+        const all = (v.array_ || []).map((d) => d.data);
+        if (snap && Object.prototype.hasOwnProperty.call(snap.lists, v.id_) && JSON.stringify(all) === JSON.stringify(snap.lists[v.id_])) return void unchanged++;
+        const cap = Array.isArray(opts.lists) ? 1000 : 30;
+        st.lists[key] = all.slice(0, cap).map(r4);
+        if (all.length > cap) st.lists[key].push(`…(+${all.length - cap}개, 전체는 entry_runtime_state lists=['${key}'])`);
       });
     }
+    if (unchanged) st.unchanged = `${unchanged}개 변수/리스트는 실행 시작 때와 값이 같아 생략(필요하면 entry_runtime_state에 이름을 지정)`;
     if (want('objects')) st.objects = [];
     if (anyFilter) {
       const asked = [].concat(opts.variables || [], opts.lists || []).map(String);
