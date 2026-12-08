@@ -43,7 +43,7 @@ function listTools() {
 (async () => {
   fs.rmSync(STAGE, { recursive: true, force: true });
   fs.mkdirSync(STAGE, { recursive: true });
-  for (const f of ['src', 'GUIDE.md', 'GUIDE_STYLE.md', 'README.md', 'CHANGELOG.md', 'LICENSE', 'package.json']) copy(f);
+  for (const f of ['src', 'extension', 'GUIDE.md', 'GUIDE_STYLE.md', 'README.md', 'CHANGELOG.md', 'LICENSE', 'package.json']) copy(f);
   fs.copyFileSync(path.join(ROOT, 'assets', 'icon.png'), path.join(STAGE, 'icon.png'));
 
   // production dependencies only
@@ -61,6 +61,7 @@ function listTools() {
       '',
       '- 오브젝트·배경·소리 추가, 엔트리파이썬/블록 코드 작성, 변수·신호·장면 관리',
       '- 실행, 키보드·마우스 입력, 스크린샷과 변수 값으로 동작 확인',
+      '- 크롬 확장 「Entry MCP 연결」을 설치하면 온라인 엔트리(playentry.org) 작업 화면도 조작 ("온라인 엔트리에 연결해줘")',
       '',
       '**준비물:** 엔트리 오프라인 앱(https://playentry.org/download/offline). 엔트리가 기본 위치가 아닌 곳에 설치돼 있으면 설정에서 실행 파일을 골라 주세요.',
       '',

@@ -12,15 +12,28 @@ const { AssetLibrary } = require('./assets');
 const { findEntryExe, findEntryAsar, isEntryProcessRunning, killEntry, startEntry, sleep } = require('./launcher');
 const { inspectEnt, pruneTemp, tempRel } = require('./entfile');
 const audio = require('./audio');
+const { ExtensionHub, OnlineCdpClient, EXTENSION_DIR, EXTENSION_VERSION, EXTENSION_ID } = require('./online');
 
 const PORT = Number(process.env.ENTRY_DEBUG_PORT || 9333);
-const cdp = new CdpClient(PORT);
+// two ways to reach Entry: the offline app (CDP on PORT) or an online playentry.org tab (Chrome extension).
+// `cdp` is whichever one is in use; entry_launch(target) switches it.
+const offlineCdp = new CdpClient(PORT);
+const hub = new ExtensionHub();
+const onlineCdp = new OnlineCdpClient(hub);
+let cdp = process.env.ENTRY_TARGET === 'online' ? onlineCdp : offlineCdp;
+const isOnline = () => cdp === onlineCdp;
+if (process.env.ENTRY_ONLINE !== '0') hub.start().catch(() => {});
 let assets = null;
 function getAssets() {
   if (assets) return assets;
   const exe = findEntryExe();
   const asarPath = findEntryAsar(exe);
-  if (!asarPath) throw new Error('엔트리 리소스(app.asar)를 찾지 못했습니다. 환경변수 ENTRY_ASAR로 경로를 지정하세요.');
+  if (!asarPath) {
+    throw new Error(
+      '엔트리 리소스(app.asar)를 찾지 못했습니다. 환경변수 ENTRY_ASAR로 경로를 지정하세요.' +
+        (isOnline() ? ' (라이브러리 검색은 온라인에서도 엔트리 오프라인 앱의 내장 목록을 씁니다. 오프라인 앱을 설치하면 온라인 작업에서도 라이브러리 그림·소리를 넣을 수 있습니다.)' : '')
+    );
+  }
   assets = new AssetLibrary(asarPath);
   assets.load();
   return assets;
@@ -89,7 +102,106 @@ const errorResult = (e) => {
   return { isError: true, content: [{ type: 'text', text: '오류: ' + msg }] };
 };
 
+// ------------------------------------------------------------------ online Entry (Chrome extension)
+// The extension is loaded from a fixed folder in the workspace (the npm / npx copy of this package can move).
+const EXT_HOME = path.join(HOME, 'chrome-extension');
+// remembered across MCP restarts: has the extension ever connected on this computer? (then it is installed,
+// and a slow first connection means "asleep", not "missing")
+const ONLINE_STATE = path.join(HOME, '.online-connected');
+const extensionSeen = () => hub.everConnected || fs.existsSync(ONLINE_STATE);
+hub.onEvent((m) => {
+  if (m.type !== 'connected') return;
+  try {
+    fs.mkdirSync(path.dirname(ONLINE_STATE), { recursive: true });
+    fs.writeFileSync(ONLINE_STATE, new Date().toISOString() + ' ' + (m.version || ''));
+  } catch (e) {}
+});
+
+// open a URL in the user's default browser (the extension notices a new Entry tab at once)
+function openInBrowser(url) {
+  const { spawn } = require('child_process');
+  try {
+    if (process.platform === 'win32') spawn('cmd.exe', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    else if (process.platform === 'darwin') spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+    else spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+function installExtensionFolder() {
+  let updated = false;
+  try {
+    const cur = fs.existsSync(path.join(EXT_HOME, 'manifest.json')) ? JSON.parse(fs.readFileSync(path.join(EXT_HOME, 'manifest.json'), 'utf8')).version : null;
+    if (cur !== EXTENSION_VERSION || !fs.existsSync(path.join(EXT_HOME, 'background.js'))) {
+      fs.mkdirSync(EXT_HOME, { recursive: true });
+      for (const f of fs.readdirSync(EXTENSION_DIR)) fs.copyFileSync(path.join(EXTENSION_DIR, f), path.join(EXT_HOME, f));
+      updated = cur !== null;
+    }
+  } catch (e) {
+    return { dir: EXTENSION_DIR, error: e.message };
+  }
+  return { dir: EXT_HOME, updated };
+}
+
+// open the extension folder and Chrome's extensions page, so installing is: developer mode → load unpacked → pick folder
+function openExtensionSetup(dir) {
+  const { spawn } = require('child_process');
+  const run = (cmd, args) => {
+    try {
+      spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: false }).unref();
+      return true;
+    } catch (e) {
+      return false;
+    }
+  };
+  const opened = [];
+  if (process.platform === 'win32') {
+    if (run('explorer.exe', [dir])) opened.push('folder');
+    const chrome = [process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA].filter(Boolean).map((b) => path.join(b, 'Google', 'Chrome', 'Application', 'chrome.exe')).find((p) => fs.existsSync(p));
+    if (chrome && run(chrome, ['chrome://extensions'])) opened.push('chrome://extensions');
+  } else if (process.platform === 'darwin') {
+    if (run('open', [dir])) opened.push('folder');
+    if (run('open', ['-a', 'Google Chrome', 'chrome://extensions'])) opened.push('chrome://extensions');
+  }
+  return opened;
+}
+
+function onlineSetupSteps(dir) {
+  return [
+    '크롬 주소창에 chrome://extensions 를 엽니다.',
+    '오른쪽 위 "개발자 모드"를 켭니다.',
+    '"압축해제된 확장 프로그램을 로드합니다"를 누르고 이 폴더를 고릅니다: ' + dir,
+    '(처음 한 번만) 확장 아이콘 목록에서 "Entry MCP 연결"을 고정해 두면 연결 상태를 보기 쉽습니다.',
+  ];
+}
+
+function onlineHint(e) {
+  const m = String((e && e.message) || e || '');
+  if (/^PAUSED:/.test(m)) return m.replace(/^PAUSED:\s*/, '');
+  if (/^NO_TAB:/.test(m)) return m.replace(/^NO_TAB:\s*/, '') + " entry_launch(target='online')으로 엔트리 작업 화면을 열 수 있습니다.";
+  return m;
+}
+
+async function ensureOnline() {
+  if (onlineCdp.connected) return;
+  if (!hub.port) await hub.start();
+  if (!hub.connected && !(await hub.waitConnected(extensionSeen() ? 6000 : 1000))) {
+    throw new Error(
+      hub.port
+        ? "Chrome 확장 프로그램 'Entry MCP 연결'이 연결돼 있지 않습니다. entry_launch(target='online')을 호출하면 설치 방법을 알려 줍니다 (이미 설치돼 있다면 크롬이 켜져 있는지, 확장 팝업에서 AI 조작 허용이 켜져 있는지 확인)."
+        : '온라인 연결용 로컬 포트를 열지 못했습니다: ' + hub.startError
+    );
+  }
+  try {
+    await onlineCdp.connect();
+  } catch (e) {
+    throw new Error(onlineHint(e));
+  }
+}
+
 async function ensureConnected() {
+  if (isOnline()) return ensureOnline();
   if (cdp.connected) return;
   if (!(await cdp.isPortOpen())) {
     const running = await isEntryProcessRunning();
@@ -274,6 +386,8 @@ async function waitReady(timeoutMs = 40000) {
     } catch (e) {
       lastErr = e;
       cdp.close();
+      // online: waiting does not help when the user must act (dialog in the tab, AI control switched off)
+      if (isOnline() && /대화상자|응답하지 않습니다|PAUSED/.test(e.message)) throw e;
     }
     await sleep(700);
   }
@@ -360,7 +474,8 @@ const server = new McpServer(
       '이미 만든 작품을 고칠 때는 entry_project(new)로 처음부터 다시 만들지 마세요(현재 작품이 사라집니다). 열려 있는 작품을 그대로 두거나 entry_project(open)으로 연 뒤, ' +
       '바뀐 오브젝트만 entry_update_object / entry_set_script / entry_object_assets / entry_data로 고치고 entry_project(save)하세요. ' +
       '새 작품을 만들거나 움직임·연출·화면을 다듬기 전에는 entry_guide(topic="style")도 한 번 읽고 따르세요(사람이 만든 작품을 분석한 스타일 지침). ' +
-      '블록 형식이 헷갈리면 entry_block_reference로 확인하세요.',
+      '블록 형식이 헷갈리면 entry_block_reference로 확인하세요. ' +
+      "사용자가 온라인 엔트리(playentry.org)에서 작업하길 원하면 entry_launch(target='online')으로 사용자의 크롬 탭에 연결하세요(Chrome 확장 'Entry MCP 연결' 필요, 없으면 설치 안내가 나옴).",
   }
 );
 
@@ -401,16 +516,120 @@ ${GUIDE_STYLE}`,
 );
 
 // ---- launch / status
+const ONLINE_NOTES = [
+  "저장: entry_project(save)는 사용자 계정으로 엔트리 서버에 저장합니다(사용자가 저장을 원할 때만). .ent 파일 열기/저장(open, save의 path)은 오프라인 전용입니다.",
+  '그림·소리: 엔트리 라이브러리(entry_search_assets → entry_add_object library / entry_object_assets library_ids)만 넣을 수 있습니다. 내 컴퓨터의 파일 올리기(image_paths, files)는 아직 지원하지 않으니, 필요하면 사용자에게 엔트리 화면에서 직접 올려 달라고 하세요.',
+  '엔트리 탭이 다른 탭에 가려지거나 창이 최소화되면 크롬이 실행을 멈추거나 느리게 합니다. 실행·입력 테스트 중에는 엔트리 탭을 앞에 띄워 두라고 사용자에게 알려 주세요.',
+  '작품 공유·게시·댓글 같은 계정 활동은 하지 마세요.',
+];
+
+const NO_UPLOAD_ONLINE =
+  '온라인 엔트리에서는 내 컴퓨터의 그림·소리 파일을 올리는 기능(파일 추가·교체·mp3 변환)을 아직 지원하지 않습니다. 엔트리 라이브러리(entry_search_assets → library / library_ids)를 쓰거나, 사용자에게 엔트리 화면에서 직접 올려 달라고 하세요.';
+
+async function onlineVisibility() {
+  if (!isOnline()) return null;
+  try {
+    const v = await cdp.evaluate('document.visibilityState');
+    return v === 'visible' ? null : `엔트리 탭이 화면에 보이지 않는 상태(${v})라 크롬이 실행을 멈추거나 느리게 할 수 있습니다. 엔트리 탭을 앞에 띄워 두라고 사용자에게 알려 주세요.`;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function launchOnline(url, openSetup, recovery = 'ask') {
+  if (url && !/^https:\/\/playentry\.org\/ws(\/|\?|#|$)/.test(url)) throw new Error('url은 엔트리 작업 화면 주소(https://playentry.org/ws/...)여야 합니다.');
+  cdp = onlineCdp;
+  const notes = [];
+  const ext = installExtensionFolder();
+  if (!hub.port) await hub.start();
+  if (!hub.port) throw new Error('온라인 연결용 로컬 포트를 열지 못했습니다: ' + hub.startError);
+  // the extension looks for this server every few seconds while an Entry tab is open, when one loads, and
+  // otherwise every 30 s: if it does not show up, opening the Entry page wakes it at once
+  if (!hub.connected) await hub.waitConnected(extensionSeen() ? 8000 : 4000);
+  let openedPage = false;
+  if (!hub.connected && openSetup) {
+    openedPage = openInBrowser(url || 'https://playentry.org/ws/new');
+    if (openedPage) notes.push('기본 브라우저로 엔트리 작업 화면을 열었습니다.');
+    await hub.waitConnected(extensionSeen() ? 20000 : 12000);
+  }
+  if (!hub.connected) {
+    if (extensionSeen()) {
+      return text({
+        mode: 'online',
+        connected: false,
+        notes,
+        message: "이 컴퓨터에서 'Entry MCP 연결' 확장이 연결된 적이 있지만 지금은 응답이 없습니다. 크롬이 켜져 있는지, 확장이 켜져 있는지(chrome://extensions) 확인하고 엔트리 작업 화면(https://playentry.org/ws/new)을 크롬에서 열어 달라고 사용자에게 요청한 뒤 다시 entry_launch(target='online')을 호출하세요.",
+      });
+    }
+    const opened = openSetup ? openExtensionSetup(ext.dir) : [];
+    return text({
+      mode: 'online',
+      connected: false,
+      message:
+        "크롬 확장 프로그램 'Entry MCP 연결'이 아직 연결되지 않았습니다. 처음이면 아래 순서로 한 번만 설치하면 됩니다(사용자에게 그대로 안내하세요). " +
+        "이미 설치했다면 크롬이 켜져 있는지 확인하고, 엔트리 탭을 새로고침하거나 30초쯤 뒤에 다시 entry_launch(target='online')을 호출하세요.",
+      steps: onlineSetupSteps(ext.dir),
+      notes: notes.length ? notes : undefined,
+      extensionFolder: ext.dir,
+      opened: opened.length ? opened : undefined,
+    });
+  }
+  const st = await onlineCdp.status();
+  if (st.version !== EXTENSION_VERSION) {
+    notes.push(`확장 프로그램 버전(${st.version})이 MCP 서버(${EXTENSION_VERSION})와 다릅니다. chrome://extensions에서 'Entry MCP 연결'의 새로고침(↻) 버튼을 눌러 달라고 사용자에게 알려 주세요${ext.updated ? ' (확장 폴더는 새 버전으로 바꿔 두었습니다)' : ''}.`);
+  }
+  if (!st.enabled) {
+    return text({ mode: 'online', connected: true, ready: false, message: '확장 프로그램에서 AI 조작이 꺼져 있습니다. 크롬 오른쪽 위 Entry MCP 아이콘을 눌러 "AI가 엔트리 탭을 조작하도록 허용"을 켜 달라고 사용자에게 요청하세요.', notes });
+  }
+  if (!st.tabs.length || (url && !openedPage)) {
+    await hub.request({ type: 'open', url: url || undefined }, 40000);
+    notes.push(url ? '작품 화면을 열었습니다: ' + url : '엔트리 새 작품 화면을 열었습니다 (https://playentry.org/ws/new).');
+    onlineCdp.close();
+  }
+  let ready;
+  try {
+    ready = await waitReady(60000);
+  } catch (e) {
+    throw new Error(onlineHint(e));
+  }
+  // online "작품 복구" (예 / 아니요): the browser kept unsaved work of an earlier visit
+  if (!ready.ready && ready.modal && /복구/.test(ready.modal.text || '') && recovery !== 'ask') {
+    await cdp.call('clickModal', recovery === 'restore' ? '예' : '아니요');
+    notes.push('작품 복구 대화상자: ' + (recovery === 'restore' ? '예(복구)' : '아니요'));
+    await sleep(1500);
+    ready = await waitReady(60000);
+  }
+  if (!ready.ready) {
+    const rec = ready.modal && /복구/.test(ready.modal.text || '');
+    return text({ mode: 'online', connected: true, ready: false, modal: ready.modal, notes, message: rec ? "엔트리가 저장하지 않은 작품을 복구할지 묻고 있습니다. 사용자에게 물어본 뒤 recovery='restore'(예) 또는 'discard'(아니요)로 다시 호출하세요." : '엔트리 화면에 대화상자가 열려 있습니다. 사용자에게 확인해 달라고 하세요.' });
+  }
+  const summary = await cdp.call('summary', { brief: true });
+  const vis = await onlineVisibility();
+  if (vis) notes.push(vis);
+  const tab = onlineCdp.tab || {};
+  return text({ mode: 'online', connected: true, ready: true, tab: { title: tab.title, url: tab.url }, notes: notes.length ? notes : undefined, online: ONLINE_NOTES, project: summary });
+}
+
 tool(
   server,
   'entry_launch',
-  'Entry 오프라인 앱을 원격 디버깅 포트로 실행하고 연결합니다. 이미 연결 가능하면 그대로 연결합니다. Entry가 디버그 포트 없이 실행 중이면 restart=true가 필요합니다(앱 강제 종료 → 저장 안 된 작업 손실 가능, 사용자 확인 후 사용). restart=true는 이미 연결돼 있어도 앱을 껐다 켭니다. 시작 시 "작품 복구" 대화상자가 뜨면 recovery 옵션으로 처리합니다.',
+  [
+    'Entry에 연결합니다. 이후 모든 entry_* 도구는 연결한 쪽(오프라인 앱 또는 온라인 탭)을 조작합니다.',
+    "target='offline'(기본): Entry 오프라인 앱을 원격 디버깅 포트로 실행하고 연결합니다. 이미 연결 가능하면 그대로 연결합니다. Entry가 디버그 포트 없이 실행 중이면 restart=true가 필요합니다(앱 강제 종료 → 저장 안 된 작업 손실 가능, 사용자 확인 후 사용). restart=true는 이미 연결돼 있어도 앱을 껐다 켭니다. 시작 시 \"작품 복구\" 대화상자가 뜨면 recovery 옵션으로 처리합니다.",
+    "target='online': 사용자의 크롬에 열린 온라인 엔트리(playentry.org/ws/...) 탭을 'Entry MCP 연결' 확장 프로그램으로 조작합니다(사용자가 로그인한 계정 그대로). 확장이 없으면 설치 안내(폴더와 chrome://extensions를 열어 줌)를 돌려주니 사용자에게 그대로 전해 주세요. 엔트리 탭이 없으면 새 작품 화면을 열고, url을 주면 그 작품 화면을 엽니다.",
+  ].join('\n'),
   {
+    target: z.enum(['offline', 'online']).optional().describe("offline(기본) = 엔트리 오프라인 앱, online = 크롬의 온라인 엔트리 탭"),
+    url: z.string().optional().describe("online: 열 작품 화면 주소 (https://playentry.org/ws/...). 생략하면 열려 있는 엔트리 탭을 쓰고, 없으면 새 작품 화면을 엽니다"),
+    open_setup: z.boolean().optional().describe('online: 확장이 없을 때 설치 폴더와 chrome://extensions를 열어 줄지 (기본 true)'),
     restart: z.boolean().optional().describe('실행 중인 Entry를 강제 종료 후 디버그 모드로 재실행 (연결돼 있어도 재시작)'),
-    recovery: z.enum(['ask', 'restore', 'discard']).optional().describe("시작 시 '작품 복구' 대화상자 처리: ask(그대로 두고 보고), restore(복구=확인), discard(취소). 기본 ask"),
+    recovery: z.enum(['ask', 'restore', 'discard']).optional().describe("시작 시 '작품 복구' 대화상자 처리: ask(그대로 두고 보고), restore(복구: 오프라인 확인 / 온라인 예), discard(오프라인 취소 / 온라인 아니요). 기본 ask"),
     open_file: z.string().optional().describe('엔트리가 준비되면 열 .ent 파일 경로 (상대경로는 작업폴더/projects 기준)'),
   },
-  async ({ restart, recovery = 'ask', open_file }) => {
+  async ({ target, url, open_setup, restart, recovery = 'ask', open_file }) => {
+    // without target, stay with the side already in use (offline-only options mean offline)
+    if (target === 'online' || (!target && isOnline() && !restart && !open_file)) return launchOnline(url, open_setup !== false, recovery);
+    cdp = offlineCdp;
     const notes = [];
     const openPath = open_file ? resolveEnt(open_file) : null;
     if (!(await cdp.isPortOpen()) || restart) {
@@ -470,12 +689,24 @@ tool(
   { include: INCLUDE, scene: z.string().optional().describe('이 장면만 (이름 또는 id)') },
   async ({ include, scene }) => {
     const port = await cdp.isPortOpen();
-    if (!port) return text({ connected: false, entryRunning: await isEntryProcessRunning(), workspace: DIRS, hint: 'entry_launch를 호출하세요.' });
+    if (!port) {
+      if (isOnline()) {
+        return text({ mode: 'online', connected: false, extensionConnected: hub.connected, workspace: DIRS, hint: hub.connected ? "엔트리 작업 화면 탭이 없거나 확장에서 AI 조작이 꺼져 있습니다. entry_launch(target='online')을 호출하세요." : "Chrome 확장 'Entry MCP 연결'이 연결돼 있지 않습니다. entry_launch(target='online')을 호출하세요." });
+      }
+      return text({ mode: 'offline', connected: false, entryRunning: await isEntryProcessRunning(), onlineExtensionConnected: hub.connected || undefined, workspace: DIRS, hint: 'entry_launch를 호출하세요.' + (hub.connected ? " (온라인 엔트리 확장이 연결돼 있으니 온라인으로 작업하려면 entry_launch(target='online'))" : '') });
+    }
     await ensureConnected();
     const ready = await cdp.call('isReady');
     const modal = await cdp.call('findModal');
     const summary = ready ? await cdp.call('summary', { brief: true, include, scene }) : null;
-    return text({ connected: true, ready, modal, workspace: DIRS, project: summary });
+    const out = { mode: isOnline() ? 'online' : 'offline', connected: true, ready, modal, workspace: DIRS, project: summary };
+    if (isOnline()) {
+      const tab = onlineCdp.tab || {};
+      out.tab = { title: tab.title, url: tab.url };
+      const vis = await onlineVisibility();
+      if (vis) out.warning = vis;
+    }
+    return text(out);
   }
 );
 
@@ -491,6 +722,7 @@ tool(
     "action='rename': 작품 이름 변경(name).",
     "action='export_json': 엔트리 원본 project JSON 전체를 반환(고급 편집용, path를 주면 파일로 저장).",
     "action='import_json': project JSON(json 문자열 또는 json_path 파일)을 그대로 불러오기.",
+    "온라인 엔트리(entry_launch target='online')에서는: save가 사용자 계정으로 엔트리 서버에 저장합니다(사용자가 저장을 원할 때만, name을 주면 작품 이름도 변경). open은 지원하지 않습니다.",
   ].join('\n'),
   {
     action: z.enum(['new', 'open', 'save', 'rename', 'export_json', 'import_json']),
@@ -504,6 +736,23 @@ tool(
     restore_values: z.boolean().optional().describe('save: 테스트로 바뀐 변수/리스트 값을 연 때의 값으로 되돌린 뒤 저장'),
   },
   async ({ action, path: p, name, empty, json, json_path, prune, first_scene, restore_values }) => {
+    if (action === 'new' && isOnline()) {
+      // a fresh /ws/new tab: the work in the current tab (maybe an already saved online project) stays untouched
+      await ensureConnected();
+      await hub.request({ type: 'open' }, 40000);
+      onlineCdp.close();
+      const st = await waitReady(60000);
+      if (!st.ready && st.modal && /복구/.test(st.modal.text || '')) {
+        return text({
+          ready: false,
+          modal: st.modal,
+          message: "새 탭에서 엔트리가 저장하지 않은 작품을 복구할지 묻고 있습니다. 사용자에게 물어본 뒤 entry_launch(target='online', recovery='restore'(예) 또는 'discard'(아니요))로 답하세요. 그 뒤 새 탭에서 바로 작업하면 됩니다(이름은 entry_project rename).",
+        });
+      }
+      if (!st.ready) throw new Error('새 엔트리 탭이 준비되지 않았습니다' + (st.modal ? ': ' + JSON.stringify(st.modal).slice(0, 200) : ''));
+      const res = await bridge('newProject', name, !!empty);
+      return text(Object.assign({ note: '새 탭에 새 작품을 열었습니다. 이전 탭의 작품은 그대로 남아 있습니다.' }, res));
+    }
     if (action === 'new') {
       // how much work is about to be thrown away? (objects that already have code)
       let hadCode = 0;
@@ -518,6 +767,18 @@ tool(
         }));
       }
       return text(res);
+    }
+    if (action === 'open' && isOnline()) {
+      throw new Error("온라인 엔트리에서는 .ent 파일 열기를 지원하지 않습니다. 사용자의 다른 온라인 작품은 entry_launch(target='online', url='https://playentry.org/ws/<작품id>')로 열 수 있고, .ent 파일은 엔트리 화면의 '오프라인 작품 불러오기' 메뉴로 사용자가 직접 불러와야 합니다.");
+    }
+    if (action === 'save' && isOnline()) {
+      if (p) throw new Error('온라인 엔트리는 파일(path)이 아니라 엔트리 서버에 저장합니다. path 없이 호출하세요.');
+      const r = await bridgeT(90000, 'onlineSave', name || undefined);
+      r.aiNotice = {
+        tellUser: '공유할 때는 작품 설명 맨 위처럼 잘 보이는 곳에 AI를 활용했다고 밝혀 달라고 사용자에게 알려 주세요(세션당 한 번이면 충분합니다).',
+        example: '이 작품은 생성형 AI를 활용해 만들었습니다. (Entry MCP 사용)',
+      };
+      return text(r);
     }
     if (action === 'open') {
       if (!p) throw new Error('path가 필요합니다. (상대경로면 ' + DIRS.projects + ' 기준)');
@@ -688,6 +949,7 @@ tool(
       return text(await bridge('addLibrarySprite', sp, p, scene));
     }
     if (source === 'image') {
+      if (isOnline()) throw new Error(NO_UPLOAD_ONLINE);
       if (!image_paths || !image_paths.length) throw new Error('image_paths가 필요합니다.');
       const abs = image_paths.map((x) => findInput(x, ['images', 'home']));
       abs.forEach((x) => {
@@ -748,6 +1010,7 @@ tool(
   },
   async ({ object, action, library_ids = [], files = [], name, new_name, replacements, keep_original }) => {
     if (action === 'check_refs') return text(await bridge('checkRefs', object || null));
+    if (isOnline() && (action === 'convert_sounds' || action === 'replace_picture' || action === 'replace_sound' || files.length || (replacements && replacements.length))) throw new Error(NO_UPLOAD_ONLINE);
     if (action === 'convert_sounds') return text(await convertSounds(object));
     if (!object) throw new Error('object가 필요합니다.');
     const isSoundAction = action === 'add_sound' || action === 'replace_sound';
@@ -1059,6 +1322,10 @@ tool(
     const logs = cdp.logs.slice(logStart).filter((l) => /error|exception/i.test(l.level) && Date.now() - l.t < 120000);
     const toasts = await cdp.evaluate(`window.__entryMcp.logs.slice(${bridgeLogStart})`);
     if (logs.length || (toasts && toasts.length)) res.logs = [...(toasts || []), ...logs].slice(-30);
+    if (action !== 'stop') {
+      const vis = await onlineVisibility();
+      if (vis) res.warning = vis;
+    }
     content.push({ type: 'text', text: JSON.stringify(res, null, 1) });
     if (screenshot) content.push(await stageScreenshot('stage'));
     return { content };
@@ -1095,6 +1362,8 @@ tool(
       const late = fr.times.some((t, i) => t - i * fr.intervalMs > Math.max(50, fr.intervalMs));
       if (late) info.note = '일부 칸이 예정보다 늦게 찍혔습니다(times 참고). 엔트리 창이 가려져 있으면 느려질 수 있습니다.';
       if (fr.engine !== 'run') info.note = (info.note ? info.note + ' ' : '') + '작품이 실행 중이 아니라서 같은 화면이 반복됩니다.';
+      const vis = await onlineVisibility();
+      if (vis) info.warning = vis;
       return { content: [{ type: 'text', text: JSON.stringify(info, null, 1) }, { type: 'image', data: fr.png, mimeType: 'image/png' }] };
     }
     const img = await stageScreenshot(target);
@@ -1210,6 +1479,8 @@ tool(
     if (released) res.focusReleased = released;
     if (received.length) res.received = received;
     if (waits.length) res.waits = waits;
+    const vis = await onlineVisibility();
+    if (vis) res.warning = vis;
     if (state) res.state = await bridge('runtimeState');
     content.push({ type: 'text', text: JSON.stringify(res, null, 1) });
     if (screenshot) content.push(await stageScreenshot('stage'));
@@ -1248,4 +1519,6 @@ tool(
 (async () => {
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  // the client went away: do not linger (the online port would otherwise stay taken)
+  process.stdin.on('end', () => setTimeout(() => process.exit(0), 200));
 })();

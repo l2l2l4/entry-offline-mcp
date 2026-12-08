@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 13px/1.5 system-ui, "Malgun Gothic", sans-serif; width: 300px; margin: 0; padding: 14px; color: #1f2937; }
+  h1 { font-size: 15px; margin: 0 0 10px; }
+  .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #d1d5db; flex: none; }
+  .dot.on { background: #16a34a; }
+  .dot.mid { background: #2563eb; }
+  .muted { color: #6b7280; font-size: 12px; }
+  label.toggle { display: flex; gap: 8px; align-items: center; margin: 12px 0 6px; font-weight: 600; cursor: pointer; }
+  button { font: inherit; padding: 5px 10px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; cursor: pointer; }
+  button:hover { background: #f3f4f6; }
+  .help { margin-top: 10px; padding: 8px 10px; background: #f9fafb; border-radius: 6px; }
+  code { background: #eef2ff; padding: 0 3px; border-radius: 3px; }
+</style>
+</head>
+<body>
+  <h1>Entry MCP 연결</h1>
+  <div class="row"><span id="srvDot" class="dot"></span><span id="srv">MCP 서버 찾는 중…</span></div>
+  <div class="row"><span id="tabDot" class="dot"></span><span id="tab">엔트리 탭 확인 중…</span></div>
+  <div class="row" id="actions"></div>
+  <label class="toggle"><input type="checkbox" id="enabled"> AI가 엔트리 탭을 조작하도록 허용</label>
+  <div class="muted">AI가 조작하는 동안 크롬 위쪽에 "디버깅 중" 알림 줄이 보입니다. 그 줄의 <b>취소</b>를 누르면 바로 멈추고, 여기서 다시 허용할 때까지 조작하지 않습니다.</div>
+  <div class="help" id="help"></div>
+  <div class="muted" id="ver" style="margin-top:8px"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

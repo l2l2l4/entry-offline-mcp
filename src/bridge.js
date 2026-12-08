@@ -3,7 +3,7 @@
 // It defines window.__entryMcp, a helper layer on top of the Entry (entryjs) runtime.
 // It must be plain browser JS (no require / import).
 (function () {
-  const VERSION = 39;
+  const VERSION = 41;
   if (window.__entryMcp && window.__entryMcp.VERSION === VERSION) return;
 
   const M = { VERSION };
@@ -63,13 +63,41 @@
     return null;
   };
 
+  // online Entry (https://playentry.org/ws/...) instead of the offline app: no ipcInvoke (files), no offline
+  // workspace component; the page's own React UI owns the title and saving.
+  M.isOnline = function () {
+    return typeof window.ipcInvoke !== 'function' && /^https?:$/.test(location.protocol);
+  };
+  M.needOffline = function (what) {
+    if (M.isOnline()) fail(`온라인 엔트리에서는 ${what}을(를) 지원하지 않습니다.`);
+  };
+
   M.isReady = function () {
-    return !!(window.Entry && Entry.container && Entry.playground && Entry.engine && Entry.stage && Entry.variableContainer && Entry.scene && M.ws());
+    return !!(window.Entry && Entry.container && Entry.playground && Entry.engine && Entry.stage && Entry.variableContainer && Entry.scene && (M.isOnline() ? Entry.getMainWS && Entry.getMainWS() : M.ws()));
+  };
+
+  // online: the project title input (found by its React "titleChanged" handler)
+  function onlineTitleInput() {
+    for (const inp of document.querySelectorAll('input')) {
+      const fk = Object.keys(inp).find((k) => k.startsWith('__reactFiber'));
+      let f = fk && inp[fk];
+      for (let i = 0; i < 8 && f; i++, f = f.return) if (f.memoizedProps && typeof f.memoizedProps.titleChanged === 'function') return inp;
+    }
+    return null;
+  }
+  M.projectName = function () {
+    if (M.isOnline()) {
+      const t = onlineTitleInput();
+      return t ? t.value : undefined;
+    }
+    const ws = M.ws();
+    return ws && ws._getProjectName ? ws._getProjectName() : undefined;
   };
 
   // A modal dialog (e.g. 작품 복구) blocking the UI.
   M.findModal = function () {
-    const btns = [...document.querySelectorAll('button, a, span, div')].filter((e) => e.children.length === 0 && /^(확인|취소)$/.test((e.innerText || '').trim()) && e.offsetParent !== null);
+    // offline: 확인 / 취소, online (e.g. 작품 복구): 예 / 아니요
+    const btns = [...document.querySelectorAll('button, a, span, div')].filter((e) => e.children.length === 0 && /^(확인|취소|예|아니요)$/.test((e.innerText || '').trim()) && e.offsetParent !== null);
     if (!btns.length) return null;
     let box = btns[0];
     for (let i = 0; i < 6 && box.parentElement; i++) box = box.parentElement;
@@ -1367,7 +1395,7 @@
     const want = (k) => !opts.brief || inc.has(k) || inc.has('all');
     const scList = opts.scene !== undefined && opts.scene !== null && opts.scene !== '' ? [M.findScene(opts.scene)] : scenes();
     const res = {
-      projectName: ws && ws._getProjectName ? ws._getProjectName() : undefined,
+      projectName: M.projectName(),
       codingMode: mws && mws.getMode && mws.getMode() === Entry.Workspace.MODE_VIMBOARD ? 'python' : 'block',
       engine: Entry.engine.state,
       selectedObject: sel ? sel.name : null,
@@ -1573,13 +1601,26 @@
     return M.objectInfo(o);
   };
 
+  // Library items (the offline app's resource db). Online, the same files are already on playentry.org by
+  // filename, so the item is used as it is (Entry builds /uploads/aa/bb/... urls from the filename).
+  const libName = (x) => x.name || (x.label && (x.label.ko || x.label.en)) || '';
+  const libPicture = (p) => ({ id: hash(), name: libName(p), filename: p.filename, imageType: p.imageType || 'png', dimension: p.dimension });
+  const libSound = (s) => ({ id: hash(), name: libName(s), filename: s.filename, ext: s.ext || '.mp3', duration: s.duration });
+  async function importLibrary(kind, items) {
+    if (!M.isOnline()) return window.ipcInvoke(kind === 'sound' ? 'importSoundsFromResource' : 'importPicturesFromResource', items);
+    return items.map(kind === 'sound' ? libSound : libPicture);
+  }
+
   M.addLibrarySprite = async function (sprite, props, scene) {
-    const [s] = await window.ipcInvoke('importObjectsFromResource', [sprite]);
+    let s;
+    if (M.isOnline()) s = { name: libName(sprite), pictures: (sprite.pictures || []).map(libPicture), sounds: (sprite.sounds || []).map(libSound), category: sprite.category || {} };
+    else [s] = await window.ipcInvoke('importObjectsFromResource', [sprite]);
     const model = { id: hash(), objectType: 'sprite', sprite: s };
     return M.addObjectModel(model, props, scene);
   };
 
   M.addImageObject = async function (paths, name, props, scene) {
+    M.needOffline('내 컴퓨터 이미지 파일 올리기');
     const pics = await window.ipcInvoke('importPictures', paths);
     if (!pics || !pics.length) fail('이미지를 가져오지 못했습니다: ' + paths.join(', '));
     pics.forEach((p) => {
@@ -1640,7 +1681,8 @@
       const added = [];
       const wanted = [];
       let pics = [];
-      if (library && library.length) pics = pics.concat(await window.ipcInvoke('importPicturesFromResource', library));
+      if (files && files.length) M.needOffline('내 컴퓨터 그림 파일 올리기');
+      if (library && library.length) pics = pics.concat(await importLibrary('picture', library));
       if (files && files.length) pics = pics.concat(await window.ipcInvoke('importPictures', files));
       pics.forEach((p) => {
         p.id = hash();
@@ -1674,14 +1716,15 @@
       const added = [];
       const wanted = [];
       let sounds = [];
-      if (library && library.length) sounds = sounds.concat(await window.ipcInvoke('importSoundsFromResource', library));
+      if (files && files.length) M.needOffline('내 컴퓨터 소리 파일 올리기');
+      if (library && library.length) sounds = sounds.concat(await importLibrary('sound', library));
       if (files && files.length) sounds = sounds.concat(await window.ipcInvoke('importSounds', files));
       for (const s of sounds) {
         s.id = hash();
         if (s.fileurl) s.fileurl = s.fileurl.replace(/\\/g, '/');
         try {
           // preload into createjs (same as the app's own sound popup)
-          const path = s.fileurl || Entry.defaultPath + '/uploads/' + s.filename + (s.ext || '.mp3');
+          const path = s.fileurl || (Entry.getSoundPath ? Entry.getSoundPath(s) : Entry.defaultPath + '/uploads/' + s.filename + (s.ext || '.mp3'));
           createjs.Sound.registerSound(path, s.id, 1);
         } catch (e) {}
         wanted.push([s.id, s.name]);
@@ -1731,6 +1774,7 @@
 
   // Swap the file of existing pictures / sounds while keeping id and name, so blocks keep pointing at them.
   M.replaceAssets = async function (object, kind, items) {
+    M.needOffline('그림·소리 파일 교체');
     await M.ensureStopped();
     const o = M.findObject(object);
     const isSound = kind === 'sound';
@@ -1917,7 +1961,7 @@
     let project;
     try {
       const ws = M.ws();
-      project = ws && ws._getProjectName ? ws._getProjectName() : undefined;
+      project = M.projectName();
     } catch (e) {}
     return { id: o.id, name: o.name, project: project || '', threads, blocks: countBlocks([].concat(...threads)) };
   };
@@ -2780,12 +2824,16 @@
   };
 
   // ---------------------------------------------------------------- project level
+  // online: the server opens a fresh https://playentry.org/ws/new tab first (so an already saved online
+  // project is never replaced); here only "empty" and the name are applied.
   M.newProject = async function (name, empty) {
     await M.ensureStopped();
-    const ws = M.ws();
-    await ws.loadProject();
-    for (let i = 0; i < 50 && !(Entry.container && Entry.container.getAllObjects); i++) await sleep(100);
-    await sleep(500);
+    if (!M.isOnline()) {
+      const ws = M.ws();
+      await ws.loadProject();
+      for (let i = 0; i < 50 && !(Entry.container && Entry.container.getAllObjects); i++) await sleep(100);
+      await sleep(500);
+    } else if (!/^\/ws\/new\/?$/.test(location.pathname)) fail('온라인 새 작품은 새 작품 화면(/ws/new)에서만 만들 수 있습니다.');
     if (empty) {
       allObjects().slice().forEach((o) => Entry.container.removeObject(o, true));
     }
@@ -2794,8 +2842,23 @@
     return M.summary({ brief: true });
   };
   M.setProjectName = function (name) {
+    const has = name !== undefined && name !== null && name !== '';
+    if (M.isOnline()) {
+      const t = onlineTitleInput();
+      if (!t) fail('온라인 작품 이름 입력칸을 찾지 못했습니다.');
+      if (has) {
+        // React keeps the value in its state: set it the way typing does
+        const v = String(name).slice(0, t.maxLength > 0 ? t.maxLength : 30);
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(t, v);
+        t.dispatchEvent(new Event('input', { bubbles: true }));
+        t.dispatchEvent(new Event('change', { bubbles: true }));
+        t.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+        t.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      }
+      return t.value;
+    }
     const ws = M.ws();
-    if (name !== undefined && name !== null && name !== '') {
+    if (has) {
       try {
         ws.props.CommonActions.changeProjectName(String(name));
       } catch (e) {}
@@ -2804,14 +2867,31 @@
   };
   M.loadProjectJson = async function (project) {
     await M.ensureStopped();
-    const ws = M.ws();
     if (typeof project === 'string') project = JSON.parse(project);
-    await ws.loadProject(project);
+    if (M.isOnline()) {
+      Entry.clearProject();
+      Entry.loadProject(project);
+    } else {
+      const ws = M.ws();
+      await ws.loadProject(project);
+    }
     await sleep(800);
     M.resetBaseline();
-    return M.summary({ brief: true });
+    const res = M.summary({ brief: true });
+    if (M.isOnline()) {
+      // pictures / sounds saved by the offline app point at files on that computer
+      const local = [];
+      allObjects().forEach((o) => [...(o.pictures || []), ...(o.sounds || [])].forEach((x) => {
+        const u = String(x.fileurl || '');
+        if (/^([a-zA-Z]:[\\/]|file:|\/[^/]*temp\/)|[\\/]temp[\\/]/.test(u)) local.push(o.name + '/' + x.name);
+      }));
+      if (local.length) res.warning = `내 컴퓨터 파일을 가리키는 그림·소리 ${local.length}개(${local.slice(0, 5).join(', ')}${local.length > 5 ? ' …' : ''})는 온라인에서 보이지 않거나 저장되지 않습니다. 라이브러리 그림·소리로 바꾸거나 사용자에게 엔트리 화면에서 직접 올려 달라고 하세요.`;
+      if (!/^\/ws\/new\/?$/.test(location.pathname)) res.note = '이 탭의 온라인 작품 내용을 불러온 작품으로 바꿨습니다. 이 상태로 저장하면 이 주소의 온라인 작품을 덮어씁니다.';
+    }
+    return res;
   };
   M.openEnt = async function (path) {
+    M.needOffline('.ent 파일 열기');
     await M.ensureStopped();
     const project = await window.ipcInvoke('loadProject', path);
     project.savedPath = path;
@@ -2869,7 +2949,59 @@
 
   // opts.firstScene (default true): save with the first scene selected, so the work opens there.
   // opts.restoreValues: put variables / lists back to their values from open time (+ entry_data edits) first.
+  // online: the page's own save (same as Ctrl+S / 저장하기) into the user's account. Reports what the page showed.
+  M.onlineSave = async function (name) {
+    if (!M.isOnline()) fail('온라인 엔트리가 아닙니다.');
+    await M.ensureStopped();
+    if (name) M.setProjectName(name);
+    try {
+      Entry.stage.handle && Entry.stage.handle.setVisible(false);
+      Entry.stage.update();
+    } catch (e) {}
+    M.ensureWatermarkVar();
+    M.removeMemos();
+    const L = M.logs;
+    const logFrom = L.length;
+    const before = location.pathname;
+    const visibleText = () =>
+      [...document.querySelectorAll('div, section, p, span')]
+        .filter((e) => e.offsetParent !== null && e.children.length <= 3 && /저장|로그인|실패|오류|error/i.test(e.innerText || '') && (e.innerText || '').length < 120)
+        .map((e) => e.innerText.trim().replace(/\s+/g, ' '));
+    const seenBefore = new Set(visibleText());
+    Entry.dispatchEvent('saveWorkspace');
+    const t0 = Date.now();
+    let msgs = [];
+    let toasts = [];
+    while (Date.now() - t0 < 30000) {
+      await sleep(400);
+      toasts = L.slice(logFrom).map((l) => l.text);
+      msgs = [...new Set(visibleText().filter((x) => !seenBefore.has(x)))];
+      if (toasts.length || msgs.some((m) => /로그인|실패|오류|error|저장(되었|했|완료|됨)/i.test(m)) || location.pathname !== before) {
+        await sleep(600);
+        toasts = L.slice(logFrom).map((l) => l.text);
+        msgs = [...new Set(visibleText().filter((x) => !seenBefore.has(x)))];
+        break;
+      }
+    }
+    const all = toasts.concat(msgs);
+    const needLogin = all.some((m) => /로그인/.test(m));
+    const failed = all.some((m) => /실패|오류|error/i.test(m));
+    const res = { name: M.projectName(), url: location.href.split('?')[0], messages: all.slice(0, 8) };
+    if (location.pathname !== before) res.newUrl = true;
+    if (needLogin) {
+      res.saved = false;
+      res.note = '엔트리에 로그인하지 않아 저장하지 못했습니다. 사용자에게 엔트리에 로그인한 뒤 다시 저장해 달라고 하세요 (로그인은 사용자가 직접).';
+    } else if (failed) res.saved = false;
+    else if (all.length || res.newUrl) res.saved = true;
+    else {
+      res.saved = null;
+      res.note = '30초 안에 저장 결과 표시를 찾지 못했습니다. 사용자에게 엔트리 화면에서 저장됐는지 확인해 달라고 하세요.';
+    }
+    return res;
+  };
+
   M.saveEnt = async function (path, name, opts) {
+    M.needOffline('.ent 파일 저장');
     opts = opts || {};
     await M.ensureStopped();
     if (name) M.setProjectName(name);
@@ -2959,8 +3091,14 @@
       const issues = M.pythonModeIssues();
       if (issues.length) fail('엔트리파이썬 모드로 바꾸면 코드가 사라질 수 있어 전환하지 않았습니다 (엔트리 자체 변환기 버그: 사용자 함수 호출이 잘못 변환됨). 블록 모드를 유지하세요.\n- ' + issues.join('\n- '));
     }
-    const ws = M.ws();
-    ws.handleProgramLanguageModeChanged(mode === 'python' ? 'python' : 'block');
+    if (M.isOnline()) {
+      const m = Entry.getMainWS();
+      if (mode === 'python') m.setMode({ boardType: Entry.Workspace.MODE_VIMBOARD, textType: Entry.Vim.TEXT_TYPE_PY, runType: Entry.Vim.WORKSPACE_MODE });
+      else m.setMode({ boardType: Entry.Workspace.MODE_BOARD, textType: -1 });
+    } else {
+      const ws = M.ws();
+      ws.handleProgramLanguageModeChanged(mode === 'python' ? 'python' : 'block');
+    }
     await sleep(700);
     const mws = Entry.getMainWS();
     const now = mws.getMode() === Entry.Workspace.MODE_VIMBOARD ? 'python' : 'block';

@@ -122,6 +122,37 @@ const check = (name, fn) => Promise.resolve().then(fn).then(() => { results.push
     assert.deepStrictEqual(Array.from(r.map), [0, 1, 2, 2, 3, 4, 5, 6]);
   });
 
+  await check('online: extension manifest matches the server (version, fixed id) and the hub only accepts that extension', async () => {
+    const crypto = require('crypto');
+    const WS = require('ws');
+    const on = require('../src/online');
+    const man = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'extension', 'manifest.json'), 'utf8'));
+    assert.strictEqual(man.version, require('../package.json').version, 'extension version = package version');
+    const h = crypto.createHash('sha256').update(Buffer.from(man.key, 'base64')).digest('hex').slice(0, 32);
+    const id = [...h].map((c) => String.fromCharCode(97 + parseInt(c, 16))).join('');
+    assert.strictEqual(id, on.EXTENSION_ID, 'id from manifest key');
+    for (const f of [man.background.service_worker, man.action.default_popup, ...man.content_scripts[0].js]) assert.ok(fs.existsSync(path.join(__dirname, '..', 'extension', f)), 'missing ' + f);
+    const hub = new on.ExtensionHub();
+    const port = await hub.start();
+    assert.ok(port, 'hub port: ' + hub.startError);
+    try {
+      const ping = await fetch(`http://127.0.0.1:${port}/entry-mcp/ping`);
+      assert.strictEqual(ping.status, 204);
+      const tryOrigin = (origin) => new Promise((resolve) => {
+        const w = new WS(`ws://127.0.0.1:${port}/entry-mcp`, { origin });
+        w.on('open', () => { w.close(); resolve('open'); });
+        w.on('unexpected-response', (req, res) => resolve(String(res.statusCode)));
+        w.on('error', () => resolve('error'));
+      });
+      assert.strictEqual(await tryOrigin('https://playentry.org'), '403', 'a web page is refused');
+      assert.strictEqual(await tryOrigin('chrome-extension://' + 'a'.repeat(32)), '403', 'another extension is refused');
+      assert.strictEqual(await tryOrigin('chrome-extension://' + on.EXTENSION_ID), 'open', 'the Entry MCP extension is accepted');
+    } finally {
+      hub.server.close();
+      for (const c of hub.conns) c.ws.terminate();
+    }
+  });
+
   await check('mp3 converter lookup does not crash', () => {
     const a = require('../src/audio');
     const ff = a.findFfmpeg();

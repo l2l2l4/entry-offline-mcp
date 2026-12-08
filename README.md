@@ -9,6 +9,8 @@
 블록 JSON 작성, 붓 그리기/채우기, 변수·리스트·신호·함수, 장면(복제 포함), 실행·키 입력·스크린샷으로 테스트, `.ent` 저장/열기까지 지원합니다.
 작업은 **실제 엔트리 창에서 실시간으로** 보입니다.
 
+**온라인 엔트리(playentry.org)도 됩니다** (1.5.0~): 크롬 확장 「Entry MCP 연결」을 한 번 설치하면, 같은 도구로 크롬에 열린 온라인 엔트리 작업 화면을 조작하고 내 계정에 저장할 수 있습니다. → [온라인 엔트리에서 쓰기](#온라인-엔트리playentryorg에서-쓰기-크롬-확장)
+
 > An MCP server that lets AI agents (Claude, Codex, ...) build Entry (Korean block-coding platform) projects by driving the locally installed Entry offline app (Windows and macOS).
 
 **Quick start** (needs Node.js 22+ and the Entry offline app installed):
@@ -123,10 +125,41 @@ Codex는 `config.toml`에 `command = 'node'`, `args = ['<받은 폴더>\src\inde
 - 작업하는 동안 엔트리 창을 직접 클릭/편집하면 서로 꼬일 수 있으니 지켜보기만 하세요.
 - 처음 실행할 때 작업 폴더 `문서\EntryMCP\`(projects / images / sounds / screenshots / json)를 자동으로 만듭니다.
 
+## 온라인 엔트리(playentry.org)에서 쓰기 (크롬 확장)
+엔트리 오프라인 앱 대신 **크롬에 열린 온라인 엔트리 작업 화면**을 AI가 조작합니다. 확장은 AI 계정에 로그인하지 않습니다. 이미 쓰고 있는 Claude Code·Claude 데스크톱·Codex가 위에서 설치한 이 MCP 서버를 거쳐 조작하므로, 각 앱의 로그인과 요금제를 그대로 씁니다.
+```
+Claude · Codex ⇄ (MCP) ⇄ entry-offline-mcp ⇄ (127.0.0.1 WebSocket) ⇄ 크롬 확장 「Entry MCP 연결」 ⇄ playentry.org/ws 탭
+```
+
+### 설치 (한 번만, 1분)
+1. 위 방법으로 이 MCP 서버를 설치합니다(이미 했다면 건너뛰세요).
+2. AI에게 **"온라인 엔트리에 연결해줘"**라고 말합니다. 확장이 없으면 확장 폴더(`문서\EntryMCP\chrome-extension`)와 크롬 확장 관리 화면(`chrome://extensions`)이 열립니다.
+3. 확장 관리 화면 오른쪽 위 **개발자 모드**를 켜고 → **압축해제된 확장 프로그램을 로드합니다** → 열린 폴더를 고릅니다.
+4. 다시 "온라인 엔트리에 연결해줘"라고 하면 끝입니다. 엔트리 탭이 없으면 새 작품 화면을 열어 줍니다.
+
+크롬 116 이상과 마이크로소프트 엣지에서 동작합니다(엣지는 `edge://extensions`, 왼쪽 아래 개발자 모드). MCP 서버가 새 버전이 되면 확장 폴더도 자동으로 바뀌니, 확장 관리 화면에서 「Entry MCP 연결」의 새로고침(↻)만 눌러 주세요.
+
+### 쓰는 법
+- "온라인 엔트리에서 별 피하기 게임 만들어줘"
+- "이 작품(https://playentry.org/ws/…) 열어서 점프 버그 고쳐줘"
+- "저장해줘" → 엔트리에 로그인돼 있으면 내 계정에 저장합니다(로그인은 직접 해 주세요). 새 작품은 새 탭에서 만들어서 열려 있던 작품을 덮어쓰지 않습니다.
+
+### 안전장치
+- 확장은 **엔트리 작업 화면(`https://playentry.org/ws/…`) 탭 하나**에만, 정해진 명령(코드 실행, 키·마우스 입력, 화면 캡처)만 전달합니다. 다른 사이트와 다른 탭은 건드리지 않습니다.
+- AI가 조작하는 동안 크롬 위쪽에 **"디버깅을 시작했습니다"** 알림 줄이 보입니다. 거기서 **취소**를 누르면 바로 멈추고, 확장 아이콘을 눌러 다시 허용할 때까지 조작하지 않습니다. AI 앱을 닫으면 연결도 풀립니다.
+- MCP 서버는 내 컴퓨터 안(127.0.0.1)에서만 연결을 받고, 이 확장(고정 ID)에서 온 연결만 받습니다.
+- 작품 공유·게시·댓글 같은 계정 활동은 하지 않도록 AI에게 안내합니다.
+
+### 아직 안 되는 것
+- **내 컴퓨터의 그림·소리 파일 올리기**: 엔트리 라이브러리(2천여 개 스프라이트·그림·소리)만 넣을 수 있습니다. 라이브러리 검색은 엔트리 오프라인 앱에 들어 있는 목록을 쓰므로 오프라인 앱이 설치돼 있어야 합니다. 직접 그린 그림은 엔트리 화면에서 직접 올려 주세요.
+- **.ent 파일 열기·저장**: 온라인에서는 엔트리 서버에 저장합니다. .ent 파일은 엔트리 화면의 「오프라인 작품 불러오기」를 쓰세요.
+- 엔트리 탭이 다른 탭에 가려지거나 창이 최소화되면 크롬이 실행을 멈추거나 느리게 합니다. 실행 테스트 중에는 엔트리 탭을 띄워 두세요(그럴 때는 AI가 결과에서 경고를 받습니다).
+- 로그인한 상태의 저장은 개발자가 아직 직접 시험하지 못했습니다(로그인 안 된 상태에서 "로그인 후 이용" 안내를 받는 것까지 확인). 문제가 있으면 이슈로 알려 주세요.
+
 ## 도구 목록
 | 분류 | 도구 |
 |---|---|
-| 시작/상태 | `entry_guide`, `entry_launch`, `entry_status`, `entry_logs` |
+| 시작/상태 | `entry_guide`, `entry_launch`(오프라인 앱 / `target:"online"` 온라인 탭), `entry_status`, `entry_logs` |
 | 작품 | `entry_project`(새로/열기/저장(검증·안 쓰는 파일 정리)/이름/JSON), `entry_get_project`, `entry_scene` |
 | 오브젝트 | `entry_search_assets`, `entry_preview_assets`, `entry_add_object`, `entry_update_object`, `entry_object_op`, `entry_object_assets`(모양·소리 추가·삭제·제자리 교체, wav→mp3, 끊긴 참조 검사) |
 | 코드 | `entry_set_script`(파이썬/블록, 자동 백업·되돌리기), `entry_get_script`, `entry_find_usage`(사용처 찾기), `entry_define_function`, `entry_data`, `entry_block_reference`, `entry_set_coding_mode` |
@@ -141,6 +174,8 @@ Codex는 `config.toml`에 `command = 'node'`, `args = ['<받은 폴더>\src\inde
 | `ENTRY_MCP_HOME` | `문서\EntryMCP` | 작업 폴더 |
 | `ENTRY_ASAR` | Windows: 엔트리 폴더의 `resources\app.asar`, macOS: `Entry.app/Contents/Resources/app.asar` | 내장 리소스 DB 위치 |
 | `ENTRY_FFMPEG` | 엔트리 앱에 들어 있는 ffmpeg → PATH의 ffmpeg | 소리를 mp3로 바꿀 때 쓸 ffmpeg 경로 |
+| `ENTRY_TARGET` | `offline` | `online`이면 처음부터 온라인 엔트리 탭을 조작 |
+| `ENTRY_ONLINE` | `1` | `0`이면 온라인용 로컬 포트(127.0.0.1:9334~9338)를 열지 않음 |
 
 예: `claude mcp add -s user entry -e ENTRY_PATH="D:\Entry\Entry.exe" -- cmd /c npx -y entry-offline-mcp`
 
@@ -150,7 +185,8 @@ Codex는 `config.toml`에 `command = 'node'`, `args = ['<받은 폴더>\src\inde
 ```
 AI 에이전트(Claude Code · Codex 등) ⇄ (MCP, stdio) ⇄ entry-offline-mcp ⇄ (Chrome DevTools Protocol) ⇄ 엔트리 오프라인(Electron)
 ```
-- `src/index.js` MCP 도구 · `src/cdp.js` DevTools 연결 · `src/bridge.js` 엔트리 안에 주입되는 헬퍼 · `src/assets.js` 내장 리소스 검색 · `src/launcher.js` 실행 · `src/entfile.js` .ent 파일 검사·정리 · `src/audio.js` mp3 변환
+- `src/index.js` MCP 도구 · `src/cdp.js` DevTools 연결 · `src/bridge.js` 엔트리 안에 주입되는 헬퍼 · `src/assets.js` 내장 리소스 검색 · `src/launcher.js` 실행 · `src/entfile.js` .ent 파일 검사·정리 · `src/audio.js` mp3 변환 · `src/online.js` 온라인 엔트리 연결(확장과 통신) · `extension/` 크롬 확장
+- 온라인에서는 확장이 같은 DevTools 명령을 `chrome.debugger`로 엔트리 탭에 전달하므로, 오프라인과 같은 도구·헬퍼를 그대로 씁니다.
 
 엔트리 내부 API를 사용하므로 엔트리 버전이 바뀌면 일부 기능이 동작하지 않을 수 있습니다.
 엔트리 프로그램/리소스는 포함하지 않으며, 사용자 PC에 설치된 엔트리를 그대로 사용합니다.

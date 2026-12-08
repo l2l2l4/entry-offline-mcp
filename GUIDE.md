@@ -37,6 +37,17 @@
 6. 검증: `entry_run` (스크린샷+상태) → `entry_input`(키/클릭/대답 입력) → `entry_runtime_state` → 문제 수정 반복
 7. `entry_project {action:"save"}` → 저장. 최종 화면은 `entry_screenshot {save_as}`로 남길 수 있음.
 
+## 2-1. 온라인 엔트리 (playentry.org)
+사용자가 온라인 엔트리에서 작업하길 원하면 `entry_launch {target:"online"}`. 사용자의 크롬에 열린 엔트리 작업 화면(`https://playentry.org/ws/…`) 탭을 크롬 확장 「Entry MCP 연결」로 조작한다(사용자가 로그인한 계정 그대로). 이후 모든 도구는 그 탭에 적용된다. 오프라인 앱으로 돌아가려면 `entry_launch {target:"offline"}`.
+- 결과가 `connected:false`면 `steps`(확장 설치 순서)와 `extensionFolder`를 사용자에게 그대로 안내한다. 설치는 한 번뿐이고, 설치 뒤 다시 `entry_launch {target:"online"}`.
+- 엔트리 탭이 없으면 새 작품 화면을 연다. 사용자의 기존 온라인 작품은 `url:"https://playentry.org/ws/<작품id>"`로 연다.
+- `entry_project new`는 **새 탭**에 새 작품을 연다(열려 있던 작품은 그대로). `import_json`은 지금 탭의 작품을 바꾸므로, 저장된 작품 탭이면 저장 시 그 작품을 덮어쓴다.
+- `entry_project save`(path 없이)는 엔트리 서버에 사용자 계정으로 저장한다. **사용자가 저장을 원할 때만.** `saved:false` + 로그인 안내면 사용자에게 로그인해 달라고 한다(로그인은 사용자가 직접). `saved:null`이면 화면에서 저장됐는지 사용자에게 확인해 달라고 한다.
+- 그림·소리는 라이브러리만: `entry_search_assets` → `entry_add_object {source:"library"}`, `entry_object_assets {library_ids}`. 내 컴퓨터 파일(`image_paths`, `files`, `replace_*`, `convert_sounds`)과 `.ent` 열기는 온라인에서 안 된다 — 필요하면 사용자에게 엔트리 화면에서 직접 올려 달라고 한다.
+- 결과에 `warning`(엔트리 탭이 화면에 보이지 않음)이 있으면 크롬이 실행을 멈추거나 느리게 하므로, 실행·입력 테스트 전에 엔트리 탭을 앞에 띄워 달라고 사용자에게 말한다.
+- 작품 공유·게시·댓글·좋아요 같은 계정 활동은 하지 않는다. `entry_eval_js`로 엔트리 사이트의 다른 기능(서버 요청 등)을 쓰지 않는다.
+- 오류에 "AI 조작이 꺼져 있습니다"가 나오면 사용자가 크롬의 디버깅 알림 줄에서 취소했거나 확장에서 끈 것이다. 다시 켜 달라고 부탁하고, 켜기 전에는 다시 시도하지 않는다.
+
 ## 3. 무대 / 좌표 / 속성
 - 무대 480×270. x: -240(왼쪽)~240(오른쪽), y: -135(아래)~135(위). 중심 (0,0).
 - `rotation`(방향) 기본 0 = 그림 원래 각도. `direction`(이동 방향) 기본 90 = 오른쪽, 0 = 위.
